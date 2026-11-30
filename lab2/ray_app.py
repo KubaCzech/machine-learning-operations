@@ -19,14 +19,14 @@ from ray import serve
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from common import BATCHING, MAX_BATCH_SIZE, ModelRunner
+from common import BATCHING, MAX_BATCH_SIZE, REPLICAS, ModelRunner
 
 # Ray Serve dynamic batching: a batch is dispatched when it is full (MAX_BATCH_SIZE) or when
 # BATCH_WAIT_MS has passed since its first request - a fixed window, whatever the traffic.
 BATCH_WAIT_MS = float(os.environ.get("BATCH_WAIT_MS", "5"))
 
 
-@serve.deployment(num_replicas=1, max_ongoing_requests=1024)
+@serve.deployment(num_replicas=REPLICAS, max_ongoing_requests=1024)
 class CifarClassifier:
     def __init__(self) -> None:
         self.runner = ModelRunner()

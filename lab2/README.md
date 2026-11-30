@@ -1,409 +1,306 @@
-# Lab 2 (HW2): serwowanie modelu jako API + benchmark dynamicznego batchowania
+# HW2: serving a model as an API and benchmarking dynamic batching
 
-Polecenie: [`homeworks/HOMEWORK2.MD`](../homeworks/HOMEWORK2.MD) · English version: [README.en.md](README.en.md)
+Task: [`homeworks/HOMEWORK2.MD`](../homeworks/HOMEWORK2.MD)
 
-Model z HW1 (klasyfikator CIFAR-10, mały ResNet, `models/lab1/best`, 90,73% dokładności na zbiorze testowym)
-jest wystawiony jako REST API w **dwóch** narzędziach i zmierzony z batchowaniem i bez:
+The CIFAR-10 classifier from HW1 (a small ResNet, 692k parameters, 90.73% test accuracy) is exported to TorchScript and
+served as a REST API by two frameworks, **BentoML** (adaptive batching) and **Ray Serve** (dynamic batching). Each is
+load-tested with and without batching on an Apple Silicon GPU (MPS).
 
-| Narzędzie | Batchowanie | Gdzie jest skonfigurowane |
+**What came out:**
+
+* Batching raised the throughput of one server **3.5× in BentoML** (425 → 1501 samples/s) and **1.9× in Ray Serve**
+  (471 → 907), while *lowering* p95 latency under load.
+* **The GPU was never the bottleneck.** With batching it is 36% busy; the limit is Python and HTTP around the model.
+* **Batching and replicas multiply.** One BentoML replica with batching (1597 samples/s) beats four without (1392);
+  four with batching reach about 4100. Ray Serve does not scale on one machine at all: its single HTTP proxy is the limit.
+* **Under bursty traffic batching is what keeps the service up:** p95 during bursts is 77 ms with BentoML's adaptive
+  batching, 222 ms with Ray Serve's fixed window and 1.7 s without batching.
+* **No fixed batching window is right for every load:** the best Ray Serve window is 2 ms at 8 clients and 50 ms at 128.
+  Adaptive batching needs no window, but it remembers past traffic and can collapse if its latency budget is set too tight.
+
+## 1. What is batching?
+
+A GPU model call has a large fixed cost and a tiny cost per extra input. Here one call takes **1.9 ms for 1 image and
+6.4 ms for 64 images** (0.1 ms per image), so the bare model does 520 images/s one by one and 10,000 images/s in
+batches of 64. Clients, however, send images one at a time. **Server-side batching** closes that gap: the server holds
+incoming requests for a moment, runs them through the model as one batch, and splits the results back. The price is the
+waiting time, so batching trades latency at low load for throughput at high load.
+
+![batching concept](results/batching_concept.png)
+
+*The same 12 requests served one by one (top) and with a 5 ms batching window (bottom); the numbers are batch sizes.
+The burst of 10 is finished in 8 ms instead of 20 ms, but the two lonely requests on the right wait 5 ms for nothing.*
+
+The two families differ in who decides how long to wait:
+
+| | Dynamic batching (fixed window) | Adaptive batching |
 |---|---|---|
-| **BentoML 1.4.40** | adaptacyjne (`batchable=True`, `max_batch_size`, `max_latency_ms`) | [`service.py`](service.py) |
-| **Ray Serve 2.60.0** | dynamiczne ze stałym oknem (`@serve.batch`, `max_batch_size`, `batch_wait_timeout_s`) | [`ray_app.py`](ray_app.py) |
+| Rule | Send the batch when it has `max_batch_size` requests **or** a fixed time has passed since the first one | The server measures how long batches take and how fast requests arrive, and decides for every batch whether waiting is worth it |
+| You set | max batch size + wait time | max batch size + a latency budget |
+| Good | Simple, stateless, behaves the same at any time | Nothing to tune per load level; no waiting when traffic is low; large batches when it is high |
+| Bad | The right window depends on the load: too short gives small batches, too long taxes every request at low load | Has internal state, so behaviour depends on past traffic; harder to reason about; rejects requests it predicts will miss the budget |
+| Frameworks | NVIDIA Triton (`max_queue_delay_microseconds`), TorchServe (`max_batch_delay`), Ray Serve (`batch_wait_timeout_s`), LitServe (`batch_timeout`), TensorFlow Serving (`batch_timeout_micros`) | BentoML (`max_latency_ms`) |
 
-Wyniki: [`results/results.md`](results/results.md) (tabele) i wykresy w [`results/`](results/).
+## 2. The service
 
-## Prezentacja (5 min): plan i co mówimy
-
-| # | Punkt | Czas | Gdzie w tym pliku |
-|---|---|---|---|
-| 1 | Model i zadanie, narzędzia i dlaczego | 0:30 | niżej + [Dlaczego…](#dlaczego-best-mps-i-te-dwa-narzędzia) |
-| 2 | Kod: gdzie jest batchowanie | 0:30 | niżej |
-| 3 | Żądanie na żywo | 0:30 | niżej + [Przykładowe żądanie](#przykładowe-żądanie-na-żywo) |
-| 4 | Pytanie do sali, potem tabela porównawcza | 0:45 | [Cztery konfiguracje obok siebie](#cztery-konfiguracje-obok-siebie) |
-| 5 | Kolano | 0:30 | [Kolano](#kolano-współbieżność-1128) |
-| 6 | Wąskie gardło | 0:45 | [Kto jest wąskim gardłem?](#kto-jest-wąskim-gardłem) |
-| 7 | Dynamiczne vs adaptacyjne + histereza | 0:45 | [Batchowanie dynamiczne vs adaptacyjne](#batchowanie-dynamiczne-ray-serve-vs-adaptacyjne-bentoml) |
-| 8 | Rekomendacja produkcyjna | 0:20 | [Rekomendacja produkcyjna](#rekomendacja-produkcyjna) |
-| 9 | Problemy + wniosek w jednym zdaniu | 0:25 | [Problemy](#problemy-które-warto-znać) + niżej |
-
-**1. Model i zadanie (przypomnienie z HW1).** Klasyfikacja obrazów CIFAR-10: 10 klas, kolorowe obrazki 32×32. Model to
-mały ResNet w PyTorch Lightning, z hiperparametrami dobranymi przez Optunę (`models/lab1/best`). Ma 692 tys. parametrów
-i 90,73% dokładności na zbiorze testowym. Do serwowania eksportujemy go do TorchScript (`export_model.py`), z
-normalizacją i softmaxem w środku, więc serwer dostaje surowe bajty obrazka. Dokładność po eksporcie jest taka sama.
-Narzędzia: **BentoML** (batchowanie adaptacyjne) i **Ray Serve** (dynamiczne ze stałym oknem). Wybrałem je, bo
-dobrze pokazują różnicę między tymi dwoma rodzajami batchowania, a oba działają natywnie na Macu z GPU (MPS).
-Triton na Macu działa tylko w Dockerze, bez GPU.
-
-**2. Gdzie jest batchowanie w kodzie.** Model i kod wspólny (`common.py`) są takie same dla obu narzędzi; różni je
-tylko ten fragment.
-
-BentoML ([`service.py`](service.py)): jeden dekorator; dyspozytor sam składa żądania w paczkę.
+Both servers load the same TorchScript model through the same code ([`common.py`](common.py)); normalisation and softmax
+are inside the exported model, so the API takes raw pixels. Turning batching on is one line in either framework:
 
 ```python
-batching_options = (
-    {"batchable": True, "batch_dim": 0, "max_batch_size": MAX_BATCH_SIZE, "max_latency_ms": MAX_LATENCY_MS}
-    if BATCHING
-    else {"batchable": False}
-)
-
-@bentoml.api(**batching_options)
-def predict(self, images: list[str]) -> list[dict]:
-    # with batching on, `images` is the concatenation of the lists of many requests
-    return self.runner.predict(images)
+@bentoml.api(batchable=True, max_batch_size=64, max_latency_ms=1000)       # BentoML, service.py
+@serve.batch(max_batch_size=64, batch_wait_timeout_s=0.005)                # Ray Serve, ray_app.py
 ```
 
-Ray Serve ([`ray_app.py`](ray_app.py)): `@serve.batch` daje listę żądań, a podział wyników z powrotem robimy sami.
-
-```python
-@serve.batch(max_batch_size=MAX_BATCH_SIZE, batch_wait_timeout_s=BATCH_WAIT_MS / 1000)
-async def _predict_batched(self, requests: list[list[str]]) -> list[list[dict]]:
-    flat = [image for images in requests for image in images]
-    predictions = await self._run(flat)
-    ...  # split predictions back, one list per request
-```
-
-Parametry: `max_batch_size=64` w obu; BentoML `max_latency_ms=1000` (to budżet opóźnienia, nie okno); Ray Serve
-okno 5 ms.
-
-**3. Żądanie na żywo** (przed prezentacją uruchom serwer w osobnym terminalu):
+In BentoML the method simply receives a longer list. In Ray Serve it receives a list of requests and has to split the
+predictions back itself (8 more lines).
 
 ```bash
-cd lab2 && source .venv/bin/activate
-BATCHING=1 bentoml serve service:CifarClassifier --port 3111          # terminal 1, start ~10 s
+BATCHING=1 bentoml serve service:CifarClassifier --port 3111               # or: BATCHING=1 serve run ray_serve.yaml
 
-curl -s -X POST http://127.0.0.1:3111/predict \
-     -H 'content-type: application/json' -d @sample_request.json      # terminal 2
+curl -s -X POST http://127.0.0.1:3111/predict -H 'content-type: application/json' -d @sample_request.json
 # [{"label": "cat", "class_id": 3, "confidence": 0.9572}]
-python client_example.py                                              # 8 obrazków ze zbioru testowego
 ```
 
-**4. Pytanie do sali przed pokazaniem tabeli:** „Które narzędzie wygrało i ile dało batchowanie: 1,5×, 3× czy 10×?".
-Odpowiedź: BentoML; batchowanie dało 3,5× w BentoML i 1,9× w Ray Serve. Sam model na GPU dałby ~20× (paczka 64 vs 1),
-ale resztę zjada narzut HTTP i Pythona (punkt 6).
+<img src="sample_image.png" width="96" alt="the image in sample_request.json: a cat">
 
-**9. Wniosek w jednym zdaniu:** *Zanim włączysz batchowanie, zmierz, gdzie idzie czas. U nas batchowanie dało 3,5×,
-bo koszt modelu na GPU jest prawie stały na wywołanie. Dalej ogranicza już proces Pythona obsługujący HTTP, nie GPU.
-Kolejny krok to więcej replik, a nie większe paczki.*
+`sample_request.json` holds the first CIFAR-10 test image (a cat, above enlarged) as base64 of its 3,072 raw bytes.
 
-## Dlaczego `best`, MPS i te dwa narzędzia
+## 3. How the load test works: requests, clients, concurrency, processes
 
-* **Model `best`** ma najwyższą dokładność z trzech modeli HW1 (90,7% vs 85,5% i 77,9%) i jest największy (692 tys. parametrów),
-  więc batchowanie ma najwięcej do zyskania na tle narzutu HTTP.
-* **Urządzenie: GPU Apple Silicon (MPS).** Sam model (bez HTTP) na MPS: 1 obrazek ≈ 2,4 ms, paczka 64 ≈ 6,7 ms,
-  czyli przepustowość rośnie z ok. 420 do ok. 9 500 próbek/s. Na CPU batchowanie daje najwyżej ok. 1,5×.
-  Na CPU zrobiony jest krótszy pomiar kontrolny.
-* **BentoML** ma prawdziwie *adaptacyjne* batchowanie, o które prosi polecenie. **Ray Serve** ma klasyczne *dynamiczne*
-  batchowanie ze stałym oknem, więc dobrze pokazuje różnicę. Oba działają natywnie na macOS z dostępem do MPS.
-  Triton działałby na Macu tylko w Dockerze, a kontener na macOS nie ma dostępu do GPU.
-
-## Struktura
-
-```
-lab2/
-├── export_model.py        # checkpoint Lightning -> TorchScript (models/lab2/model.pt) + kontrola dokładności
-├── common.py              # wspólny kod obu serwerów: ładowanie modelu, dekodowanie wejścia, inferencja, statystyki
-├── service.py             # serwis BentoML (port 3111)
-├── ray_app.py             # aplikacja Ray Serve
-├── ray_serve.yaml         # konfiguracja Ray Serve (port 8111, bez logów dostępu)
-├── client_example.py      # przykładowy klient (requests)
-├── sample_request.json    # gotowe żądanie dla cURL (1 obrazek, prawdziwa klasa: cat)
-├── benchmark/
-│   ├── loadtest.py        # jeden pomiar: N współbieżnych klientów, rozgrzewka + okno 60 s
-│   ├── run_benchmark.py   # cały benchmark: narzędzia × batchowanie × współbieżność × powtórzenia
-│   ├── hysteresis.py      # czy adaptacyjne batchowanie pamięta przeszły ruch? (1 klient przed/po fali)
-│   ├── find_bottleneck.py # wykorzystanie GPU pod obciążeniem + koszt każdego kroku żądania
-│   └── make_report.py     # tabele (results/results.md) i wykresy (results/*.png)
-└── results/
-    ├── raw.jsonl          # surowe wyniki (1 linia = 1 pomiar), MPS
-    ├── raw_cpu.jsonl      # pomiar kontrolny na CPU
-    ├── hysteresis.jsonl, bottleneck.json
-    ├── results.md         # tabele
-    ├── sweep.png, knee.png, bottleneck.png
-    └── invalid_run1/, invalid_run2_*/   # odrzucone pomiary (patrz „Problemy")
+```mermaid
+flowchart LR
+    subgraph LG["Load generator (up to 4 OS processes)"]
+        C1["client 1"]
+        C2["client 2"]
+        CN["client N"]
+    end
+    subgraph S["Server process = 1 replica"]
+        H["HTTP handling<br/>(Python)"] --> Q["batcher<br/>queue"] --> M["model on the GPU<br/>one call at a time"]
+    end
+    C1 & C2 & CN -- "POST /predict, 1 image" --> H
 ```
 
-Wyeksportowany model trafia do `models/lab2/` (`model.pt`, `model_info.json`, przykładowe obrazki testowe).
+* **Request:** one HTTP POST with one image, answered with one prediction. So requests/s = samples/s.
+* **Client:** one simulated user, a loop of *send a request → wait for the answer → send the next one*
+  (a **closed loop**). A client is a lightweight coroutine, not a process.
+* **Concurrency N:** the number of such clients running at once, so at most N requests are in flight. It is not a
+  request rate: the rate follows from it as throughput ≈ N / latency. Only with N > 1 can the server find several
+  requests waiting at the same moment, which is the only time batching can do anything.
+* **Process:** an operating-system process with its own Python interpreter, which runs Python code on one core at a
+  time (the GIL). The N clients are spread over up to 4 processes so that the load generator is never the limit
+  (the busiest one uses under 25% of a core).
+* **Replica** (a "worker" in BentoML): one server process with its own copy of the model and its own batcher.
+  Everything uses 1 replica unless stated otherwise.
 
-## Środowisko
+**Method:** throughput over a 60 s window after a 15 s warm-up, latency percentiles measured at the client, concurrency
+1 to 128, 3 repeats (mean reported), client and server on the same laptop (11 CPU cores, 18 GB RAM, PyTorch 2.5.1),
+always on AC power. Batching settings: `max_batch_size=64`, BentoML `max_latency_ms=1000`, Ray Serve window 5 ms.
+The three extra experiments (sections 7 to 9) use 30 s windows after a 10 s warm-up.
+Full tables: [`results/results.md`](results/results.md).
 
-Python 3.12, osobne środowisko jak w lab1:
+## 4. Result: batching on one replica
 
-```bash
-cd lab2
-uv python install 3.12
-uv venv --python 3.12 .venv
-source .venv/bin/activate
-uv pip install -r requirements.txt
-touch .venv/.metadata_never_index   # macOS: Spotlight indeksujący świeże .venv zjada kilka rdzeni
-```
-
-## Uruchomienie
-
-```bash
-python export_model.py      # raz: models/lab1/best/best.ckpt -> models/lab2/model.pt
-
-# BentoML (http://127.0.0.1:3111)
-BATCHING=1 bentoml serve service:CifarClassifier --port 3111   # z adaptacyjnym batchowaniem
-BATCHING=0 bentoml serve service:CifarClassifier --port 3111   # bez batchowania
-
-# Ray Serve (http://127.0.0.1:8111)
-BATCHING=1 serve run ray_serve.yaml   # z dynamicznym batchowaniem
-BATCHING=0 serve run ray_serve.yaml   # bez batchowania
-```
-
-Porty 3111/8111 zamiast domyślnych 3000/8000, bo te bywają zajęte (u mnie przez kontenery Dockera).
-
-Zmienne środowiskowe (czyta je `common.py`, `service.py` i `ray_app.py`):
-
-| Zmienna | Domyślnie | Znaczenie |
-|---|---|---|
-| `BATCHING` | `1` | `1` = batchowanie włączone, `0` = wyłączone |
-| `DEVICE` | `mps` (jeśli jest) | `mps`, `cpu` albo `cuda` |
-| `MAX_BATCH_SIZE` | `64` | maksymalna wielkość paczki (oba narzędzia) |
-| `MAX_LATENCY_MS` | `1000` | BentoML: budżet opóźnienia żądania |
-| `BATCH_WAIT_MS` | `5` | Ray Serve: stałe okno czekania na paczkę |
-| `TORCH_THREADS` | `4` | wątki PyTorch na CPU |
-
-## API i przykładowe żądanie
-
-`POST /predict` przyjmuje JSON `{"images": [...]}`, gdzie każdy obrazek to base64 z 3 072 surowych bajtów
-(32×32×3, RGB, `uint8`). Zwraca jedną predykcję na obrazek. Normalizacja i softmax są wbudowane w wyeksportowany model.
-
-```bash
-curl -s -X POST http://127.0.0.1:3111/predict \
-     -H 'content-type: application/json' -d @sample_request.json
-```
-
-```json
-[{"label": "cat", "class_id": 3, "confidence": 0.9572}]
-```
-
-Klient w Pythonie (8 obrazków ze zbioru testowego):
-
-```bash
-python client_example.py                              # BentoML
-python client_example.py --url http://127.0.0.1:8111  # Ray Serve
-```
-
-Dodatkowo oba serwery mają `POST /stats` (histogram wielkości paczek, które batcher naprawdę utworzył, i czas
-spędzony w modelu) oraz `POST /reset_stats`.
-
-## Benchmark
-
-```bash
-python benchmark/run_benchmark.py      # pełny przebieg (~2 h): 2 narzędzia × 2 tryby × 8 poziomów × 3 powtórzenia
-python benchmark/run_benchmark.py --tools bentoml --device cpu --concurrency 1 8 32 --tag cpu --out results/raw_cpu.jsonl
-python benchmark/hysteresis.py         # histereza batchowania (BentoML; --tool ray jako kontrola)
-python benchmark/find_bottleneck.py    # wykorzystanie GPU + koszt kroków żądania
-python benchmark/make_report.py        # tabele i wykresy
-python benchmark/loadtest.py --url http://127.0.0.1:3111 --concurrency 32   # pojedynczy pomiar na działającym serwerze
-```
-
-Metodologia (zgodnie z poleceniem):
-
-* **Przepustowość** w próbkach/s w stałym oknie **60 s**; 1 żądanie = 1 obrazek, więc żądania/s = próbki/s.
-* **Opóźnienia** p50/p95/p99 mierzone po stronie klienta.
-* **Rozgrzewka 15 s** odrzucana przed każdym pomiarem; serwer dodatkowo rozgrzewa model przy starcie.
-* **Współbieżność** 1, 2, 4, 8, 16, 32, 64, 128 klientów w pętli zamkniętej (każdy wysyła następne żądanie po odebraniu odpowiedzi).
-* **3 powtórzenia**, wynik to średnia ± odchylenie standardowe. Powtórzenia są pętlą zewnętrzną, więc powolne zmiany
-  stanu maszyny rozkładają się na wszystkie poziomy.
-* **Te same warunki** dla wszystkich konfiguracji: ten sam model, ten sam obrazek, 1 replika/1 worker, ten sam komputer
-  dla klienta i serwera. Każdy pomiar zapisuje źródło zasilania i tryb niskiego poboru energii; benchmark odmawia startu na baterii.
-* **Klient nie jest wąskim gardłem:** klienci są rozłożeni na maks. 4 procesy (asyncio + aiohttp); zapisywane jest zużycie
-  CPU najbardziej obciążonego procesu klienta (ok. 5% jednego rdzenia).
-* Dla analizy wąskiego gardła każdy pomiar zapisuje też: rzeczywiste wielkości paczek, udział czasu w modelu
-  i zużycie CPU każdego procesu serwera (psutil).
-
-Sprzęt: **Apple M3 Pro** (11 rdzeni CPU, 18 GB RAM, GPU przez MPS), macOS 26 (Darwin 25.5), PyTorch 2.5.1.
-Klient i serwer na tym samym komputerze.
-
-Parametry batchowania: `max_batch_size=64` (oba), BentoML `max_latency_ms=1000`, Ray Serve `batch_wait_timeout_s=0.005`.
-
-## Wyniki
-
-Pełne tabele (wszystkie poziomy, średnia ± odch. std., p50/p95/p99, rozmiary paczek, CPU): [`results/results.md`](results/results.md).
-Warunki: MPS, okno 60 s po 15 s rozgrzewki, 3 powtórzenia, 96/96 pomiarów na zasilaczu, 0 nieudanych żądań.
-
-### Cztery konfiguracje obok siebie
-
-| Współbieżność | BentoML, bez batchowania | BentoML, batchowanie adaptacyjne | Ray Serve, bez batchowania | Ray Serve, batchowanie dynamiczne |
+| Concurrency | BentoML, no batching | BentoML, adaptive batching | Ray Serve, no batching | Ray Serve, dynamic batching |
 |---|---|---|---|---|
-| 1 | **393 próbek/s**, p95 3,5 ms | 237 próbek/s, p95 20,0 ms ¹ | 219 próbek/s, p95 5,9 ms | 70 próbek/s, p95 16,9 ms |
-| 2 | 425 próbek/s, p95 6,2 ms | 398 próbek/s, p95 7,0 ms | **463 próbek/s**, p95 5,3 ms | 153 próbek/s, p95 14,5 ms |
-| 8 | 423 próbek/s, p95 26,0 ms | **994 próbek/s**, p95 10,9 ms | 471 próbek/s, p95 19,2 ms | 462 próbek/s, p95 19,3 ms |
-| 32 | 376 próbek/s, p95 126 ms | **1501 próbek/s**, p95 24,2 ms | 458 próbek/s, p95 80,0 ms | 907 próbek/s, p95 44,0 ms |
-| 128 | 391 próbek/s, p95 494 ms | **1473 próbek/s**, p95 393 ms | 449 próbek/s, p95 350 ms | 840 próbek/s, p95 191 ms |
-
-p50/p95/p99 [ms] na wybranych poziomach:
-
-| Konfiguracja | c=1 | c=8 | c=32 | c=128 |
-|---|---|---|---|---|
-| BentoML, bez batchowania | 2,4 / 3,5 / 6,1 | 17,8 / 26,0 / 38,1 | 82,7 / 126 / 258 | 288 / 494 / 572 |
-| BentoML, batchowanie | 2,4 / 20,0 / 33,1 ¹ | 7,9 / 10,9 / 11,7 | 18,4 / 24,2 / 27,7 | 59,4 / 393 / 605 |
-| Ray Serve, bez batchowania | 4,4 / 5,9 / 7,3 | 16,6 / 19,2 / 21,9 | 67,8 / 80,0 / 88,4 | 275 / 350 / 394 |
-| Ray Serve, batchowanie | 14,2 / 16,9 / 18,2 | 17,3 / 19,3 / 20,8 | 35,3 / 44,0 / 48,5 | 156 / 191 / 210 |
-
-¹ Duży rozrzut to nie szum: powtórzenie 1 (świeży serwer) dało 392 próbek/s i p95 3,2 ms, a powtórzenia 2 i 3 szły zaraz
-po pomiarze ze 128 klientami z poprzedniego powtórzenia i dały 145 i 175. To „pamięć" batchowania adaptacyjnego, patrz niżej.
-
-**Przyspieszenie z batchowania** (najlepsza przepustowość z vs bez): BentoML **3,5×** (1501 vs 425), Ray Serve **1,9×** (907 vs 471).
-Przy c=32 BentoML z batchowaniem ma 4× większą przepustowość *i* 5× niższe p95 niż bez batchowania: bez batchowania
-żądania po prostu stoją w kolejce.
-
-![sweep](results/sweep.png)
-
-### Kolano (współbieżność 1–128)
+| 1 | **393 samples/s**, p95 3.5 ms | 237 samples/s, p95 20.0 ms | 219 samples/s, p95 5.9 ms | 70 samples/s, p95 16.9 ms |
+| 8 | 423 samples/s, p95 26.0 ms | **994 samples/s**, p95 10.9 ms | 471 samples/s, p95 19.2 ms | 462 samples/s, p95 19.3 ms |
+| 32 | 376 samples/s, p95 126 ms | **1501 samples/s**, p95 24.2 ms | 458 samples/s, p95 80.0 ms | 907 samples/s, p95 44.0 ms |
+| 128 | 391 samples/s, p95 494 ms | **1473 samples/s**, p95 393 ms | 449 samples/s, p95 350 ms | 840 samples/s, p95 191 ms |
 
 ![knee](results/knee.png)
 
-* **Bez batchowania (oba narzędzia):** kolano już przy **c=2**. Model liczy jedno wywołanie naraz, więc przepustowość
-  staje na ~420–470 próbek/s, a każdy kolejny klient dokłada tylko kolejkę: opóźnienie rośnie liniowo z liczbą klientów
-  (prawo Little'a: p50 ≈ c / przepustowość, np. 128 / 391 ≈ 327 ms vs 288 ms zmierzone).
-* **BentoML z batchowaniem:** przepustowość rośnie do **c=32** (1501 próbek/s, p95 24 ms), potem stoi. Przy c=64 p95 to
-  jeszcze 38 ms, ale p99 skacze do 534 ms, a przy c=128 p95 to 393 ms. **Kolano: c≈32.** Dalej dokładamy już tylko opóźnienie.
-* **Ray Serve z batchowaniem:** kolano też przy **c=32** (907 próbek/s, p95 44 ms); dalej przepustowość nawet lekko spada
-  (840 przy c=128), a opóźnienie podwaja się z każdym podwojeniem liczby klientów.
+*Each point is one concurrency level. Moving right is more throughput, moving up is worse latency; the **knee** is where
+a curve stops going right and only goes up.*
 
-### Kto jest wąskim gardłem?
+* **Without batching the knee is at 2 clients.** The model serves one request per call, so throughput stops at about
+  450 samples/s and every extra client only makes the queue longer (the dashed lines go straight up).
+* **With batching the knee moves to about 32 clients** in both tools. Up to there more clients mean bigger batches, so
+  throughput grows while p95 stays under 45 ms. Past it only latency grows.
+* **At 32 clients BentoML with batching has 4× the throughput and 5× lower p95** than without. Batching is not a
+  latency-for-throughput trade once the server is busy: the alternative to waiting in a batch is waiting in a queue.
+* **At 1 client batching only costs:** there is nobody to share a batch with. Ray Serve pays its window on every request
+  (70 vs 219 samples/s).
+
+## 5. Who is the bottleneck?
 
 ![bottleneck](results/bottleneck.png)
 
-Zmierzone przez [`benchmark/find_bottleneck.py`](benchmark/find_bottleneck.py) (okna 30 s; wykorzystanie GPU z `ioreg`):
-
-| Konfiguracja, 32 klientów | Przepustowość | Wykorzyst. GPU | Czas w modelu | Średnia paczka | CPU serwera [rdzenie] |
+| 32 clients | Throughput | GPU busy | Time in model | Mean batch | Server CPU [cores] |
 |---|---|---|---|---|---|
-| BentoML, bez batchowania | 451 próbek/s | 61% | 84% | 1 | worker 0,94 |
-| BentoML, batchowanie | 1607 próbek/s | 36% | 38% | 19,8 | worker 0,77 |
-| Ray Serve, bez batchowania | 465 próbek/s | 59% | 98% | 1 | replika 1,48, proxy 0,78 |
-| Ray Serve, batchowanie | 899 próbek/s | 41% | 53% | 9,1 | replika 1,62, **proxy 1,53** |
+| BentoML, no batching | 451 samples/s | 61% | 84% | 1 | worker 0.94 |
+| BentoML, batching | 1607 samples/s | 36% | 38% | 19.8 | worker 0.77 |
+| Ray Serve, no batching | 465 samples/s | 59% | 98% | 1 | replica 1.48, proxy 0.78 |
+| Ray Serve, batching | 899 samples/s | 41% | 53% | 9.1 | replica 1.62, **proxy 1.53** |
 
-Koszt jednego żądania zmierzony w procesie, bez HTTP: parsowanie JSON 0,004 ms, dekodowanie base64 0,006 ms, model
-przy paczce 1 **1,90 ms**, przy paczce 64 **6,41 ms (0,10 ms na obrazek)**.
+* **Without batching: the fixed cost of a model call.** A call takes about 2 ms whatever the batch size and calls run
+  one after another, so the ceiling is 1 / 2.1 ms ≈ 470 samples/s. The GPU is only 60% busy while "saturated".
+* **BentoML with batching: its single Python process.** The GPU is *less* busy than without batching (36%) at 3.5× the
+  throughput. Nothing is saturated; HTTP handling (about 0.4 ms of Python per request) and model calls take turns
+  inside one process. More throughput therefore needs more processes, not a bigger batch (section 8).
+* **Ray Serve with batching: the HTTP proxy.** In Ray Serve the process that runs the model does not speak HTTP.
+  A separate process, the **proxy**, accepts every HTTP request, picks a replica and forwards the request to it as an
+  internal call, then relays the answer back: client → proxy → replica → proxy → client. That design lets replicas
+  live on many machines, but each request pays for two extra hops in Python. In BentoML the process that accepts the
+  HTTP request also runs the model, so there is no hop. Here the proxy burns 1.5 cores and feeds the replica too
+  slowly to fill batches: the mean batch stalls near 10 even with 128 clients, where BentoML always sends a full 64
+  (right plot). That is why Ray Serve gains 1.9× and BentoML 3.5×.
+* **On CPU batching gives only 1.3×** (BentoML, 915 → 1183 samples/s at 32 clients): CPU time grows almost linearly with
+  batch size, so there is no fixed cost to share. Batching pays off in proportion to how sub-linear the model is.
 
-* **Bez batchowania ogranicza koszt jednego wywołania modelu, a nie moc GPU.** MPS ma stały koszt wywołania
-  (uruchomienie kerneli, kopiowanie, synchronizacja) ok. 1,9 ms, a sam obrazek kosztuje prawie nic (0,1 ms w paczce 64).
-  Wywołania idą jedno po drugim, więc sufit to 1 / 2,1 ms ≈ 470 próbek/s. Ray Serve dochodzi do niego dokładnie (98% czasu
-  w modelu); BentoML staje na ~425–450, bo obsługa HTTP przeplata się z modelem w tym samym procesie (84% w modelu).
-* **BentoML z batchowaniem: ogranicza go jego jeden proces Pythona.** Model zajmuje tylko 38% czasu, a GPU jest zajęte w
-  36%, *mniej* niż bez batchowania, przy 3,5× większej przepustowości. Resztę czasu zjada framework: HTTP, walidacja
-  wejścia, dyspozytor i asyncio, ok. 0,4 ms Pythona na żądanie. Nasze własne dekodowanie (JSON + base64) to z tego tylko
-  0,01 ms. Ani GPU, ani CPU nie są nasycone (worker zużywa 0,77 rdzenia). Ogranicza szeregowe przeplatanie pracy HTTP
-  i wywołań modelu w jednym procesie (GIL). Dlatego skalowanie to więcej workerów/replik.
-* **Ray Serve z batchowaniem: ogranicza proxy HTTP.** Każde żądanie idzie HTTP → proxy → RPC → replika, a proxy zużywa
-  1,5 rdzenia przy 899 próbkach/s. Żądania docierają do repliki zbyt wolno, by zapełnić duże paczki, więc średnia paczka
-  staje na ~9–13 nawet przy 128 klientach (prawy wykres wyżej). Stąd 1,9× zamiast 3,5× w BentoML.
-* **Klient nie jest wąskim gardłem:** najbardziej obciążony proces klienta zużywa ≤ 5% jednego rdzenia (kolumna w `results.md`).
+## 6. Dynamic vs adaptive in practice
 
-### Batchowanie dynamiczne (Ray Serve) vs adaptacyjne (BentoML)
+BentoML's dispatcher fits a linear model `time = a·batch_size + b` to its last 50 batches and keeps a running average
+of how long requests have waited. It holds the queue only while waiting is predicted to pay off. On a fresh server with
+one client it learns not to wait at all, and under load it builds full batches by itself. Ray Serve always waits its
+window. The flip side of learning is **memory**:
 
-* **Ray Serve, `@serve.batch`: stałe okno.** Pierwsze żądanie w kolejce uruchamia zegar. Paczka wychodzi, gdy ma
-  `max_batch_size` żądań albo po `batch_wait_timeout_s` (5 ms), cokolwiek nastąpi pierwsze. Reguła nie patrzy na ruch, więc
-  **przy małym ruchu każde żądanie płaci okno**: przy 1 kliencie p50 to 14,2 ms vs 4,4 ms bez batchowania (ok. 10 ms
-  więcej, dwa razy tyle co same 5 ms okna; tego narzutu nie rozkładaliśmy dalej). Opłaca się dopiero od c≥16. Jego zaletą jest
-  **przewidywalność**: zachowuje się tak samo niezależnie od tego, co działo się wcześniej (niżej).
-* **BentoML, `CorkDispatcher`: adaptacyjne.** Na podstawie ostatnich 50 paczek dyspozytor dopasowuje liniowy model czasu
-  paczki `t(n) = a·n + b` (metodą najmniejszych kwadratów) i pamięta średni czas, jaki żądania czekały przed wysłaniem.
-  Trzyma kolejkę tylko wtedy, gdy czekanie się opłaca (`n·(wn + dt + a) ≤ 0,95·średnie_czekanie`), a najstarsze żądanie
-  mieści się w `max_latency_ms`; inaczej anuluje żądania (503). Żądania nie są więc trzymane dłużej, niż trzeba. Przy 1
-  kliencie na świeżym serwerze uczy się, że w ogóle nie warto czekać, i ma opóźnienie jak bez batchowania (p95 2,6–3,2 ms).
-  Pod obciążeniem sam tworzy duże paczki (średnio 19 przy c=32, 64 przy c=128), bez okna do strojenia.
-  Źródło: `bentoml/_internal/marshal/dispatcher.py`.
-* **Ceną adaptacyjności jest pamięć (histereza)**, zmierzona w [`benchmark/hysteresis.py`](benchmark/hysteresis.py)
-  (jeden serwer, okna 30 s, rozgrzewka 3 s, wyniki w `results/hysteresis.jsonl`):
-
-| Etap | BentoML (adaptacyjne) | Ray Serve (stałe okno 5 ms) |
+| One server, phases back to back | BentoML (adaptive) | Ray Serve (5 ms window) |
 |---|---|---|
-| 1 klient, świeży serwer | 399 próbek/s, p95 2,6 ms | 83 próbek/s, p95 13,3 ms |
-| 128 klientów | 1745 próbek/s, średnia paczka 64 | 790 próbek/s, średnia paczka 12 |
-| 1 klient, zaraz potem | **23 próbek/s**, p95 67 ms | 86 próbek/s, p95 13,0 ms |
-| 1 klient, 30 s później | 158 próbek/s, p95 19,5 ms | 84 próbek/s |
-| znów 128 klientów, potem 1 klient | 31 próbek/s, p95 52 ms | 82 próbek/s |
-| 1 klient, po restarcie serwera | 414 próbek/s, p95 2,6 ms | 83 próbek/s |
+| 1 client, fresh server | 399 samples/s, p95 2.6 ms | 83 samples/s, p95 13.3 ms |
+| 128 clients | 1745 samples/s | 790 samples/s |
+| 1 client, right after | **23 samples/s**, p95 67 ms | 86 samples/s, p95 13.0 ms |
+| 1 client, 30 s later | 158 samples/s, p95 19.5 ms | 84 samples/s, p95 13.1 ms |
 
-  Po dużym ruchu zapamiętane przez dyspozytora BentoML średnie czekanie wynosi dziesiątki milisekund, więc trzyma on
-  nawet pojedyncze żądanie, „aż paczka się zapełni". Czas czekania tego żądania trafia do tej samej średniej, więc
-  stan sam się podtrzymuje i wygasa powoli (współczynnik 0,95). Przepustowość przy 1 kliencie spada 17×. Ray Serve tego nie ma: za każdym razem 82–86 próbek/s.
+After the heavy phase the dispatcher still believes requests usually wait tens of milliseconds, so it holds a lone
+request hoping for company. That wait feeds the same average, so the state fades only slowly: a 17× drop that Ray
+Serve, having no state, does not show.
 
-### Pomiar kontrolny na CPU (BentoML, `results/raw_cpu.jsonl`)
+## 7. Unpredictable traffic: quiet periods with random bursts
 
-| Współbieżność | CPU, bez batchowania | CPU, batchowanie | MPS, batchowanie |
+The closed-loop clients above are polite: when the server slows down, they slow down too. Real users are not. Here
+requests arrive in an **open loop**, at moments drawn in advance whether or not earlier ones were answered: 50 requests/s
+with five 2-second bursts of 800 requests/s at random moments (about twice what a server without batching can handle).
+Latency counts from the moment a request was due to be sent.
+
+![bursty](results/bursty.png)
+
+| Mean of 3 traffic patterns | Quiet: p50 / p95 | During bursts: p50 / p95 | 2 s after a burst: p95 |
 |---|---|---|---|
-| 1 | **818 próbek/s**, p95 1,3 ms | 481 ± 303 próbek/s ¹ | 237 próbek/s |
-| 8 | 958 próbek/s, p95 8,6 ms | 1078 próbek/s, p95 9,2 ms | 994 próbek/s |
-| 32 | 915 próbek/s, p95 35 ms | 1183 próbek/s, p95 28 ms | **1501 próbek/s** |
+| BentoML, no batching | **6.4** / 14.0 ms | 1042 / 1692 ms | 1671 ms |
+| BentoML, adaptive batching | 11.3 / 17.7 ms | **8 / 77 ms** | 18 ms |
+| Ray Serve, no batching | 7.5 / 12.2 ms | 897 / 1452 ms | 1406 ms |
+| Ray Serve, 5 ms window | 13.3 / 16.9 ms | 24 / 222 ms | 30 ms |
+| Ray Serve, 2 ms window | 9.2 / **11.9** ms | 38 / 272 ms | **16 ms** |
 
-Na CPU batchowanie daje tylko 1,3×: czas modelu rośnie prawie liniowo z rozmiarem paczki (paczka 32 ≈ 44 ms, ~1,4 ms na
-obrazek), więc nie ma czego współdzielić. Amortyzuje się tylko narzut HTTP, a serwer zużywa ~4 rdzenie. Dla pojedynczego
-obrazka CPU jest wręcz szybszy od GPU (1,2 vs 2,4 ms, bez kosztu uruchamiania kerneli MPS i synchronizacji). GPU wygrywa
-dopiero wtedy, gdy batchowanie daje mu duże paczki: najlepszy wynik ogółem to MPS + batchowanie, a CPU zajmuje się wtedy tylko HTTP.
+* **Without batching a burst is an outage.** Requests arrive faster than they can be served, the queue grows for the
+  whole burst, and latency reaches 1.7 s and stays there for seconds after the burst is over (dashed lines).
+* **Batching absorbs the burst, and BentoML does it best:** p95 of 77 ms during bursts against 222 ms for Ray Serve.
+  The adaptive dispatcher grows its batches the moment a queue appears, with no setting to get wrong.
+* **The price is paid in the quiet periods.** BentoML with batching answers a typical quiet request in 11.3 ms instead
+  of 6.4 ms, and shows isolated spikes up to 100 ms between bursts (solid blue line): the memory effect from section 6.
+  It is far milder here than in the back-to-back test, and small next to the 20× gain during bursts.
+* **For Ray Serve the window is a dial between the two phases:** 2 ms is better when quiet, 5 ms is better in a burst.
+* **An idle machine is a slow machine.** Even without batching a quiet request takes 6.4 ms, against 2.4 ms for a
+  single client sending back to back. Timed in-process, a model call takes 1.8 ms when calls follow each other and
+  6.8 ms when they come 20 ms apart, as the CPU and GPU drop to low-power states in between. Latency measured under
+  constant load therefore understates what a lightly used service delivers.
 
-### Rekomendacja produkcyjna
+## 8. Scaling out: is batching still worth it with more replicas?
 
-**BentoML z batchowaniem adaptacyjnym na GPU**, pod warunkiem że:
+![replicas](results/replicas.png)
 
-1. **Obniżymy `max_latency_ms`** z 1000 do ok. **50–100 ms** (≈ 2–4 × p95 przy kolanie). Przy 1000 ms ogon przeciążenia przy
-   c=128 to p99 ≈ 600 ms; przy ciasnym budżecie serwer szybko odpowiada 503, a load balancer może ponowić żądanie na innej replice.
-2. **Skalujemy wszerz zamiast podnosić współbieżność:** jedna replika nasyca się na ~1500 próbek/s przy c≈32, a ogranicza
-   ją jej jeden proces Pythona, nie GPU. Więcej przepustowości to więcej `workers`/replik.
-3. **Pamiętamy o histerezie:** przy ruchu, który przeplata fale z ciszą, opóźnienie pojedynczego żądania po fali może
-   wzrosnąć ponad 10×. Jeśli krytyczne jest p95 przy małym ruchu, lepszy będzie Ray Serve z krótkim oknem (przewidywalny)
-   albo brak batchowania (przy c ≤ 2 to najszybsza opcja).
+| 128 clients | 1 replica | 2 replicas | 4 replicas |
+|---|---|---|---|
+| BentoML, no batching | 403 samples/s | 830 | 1392 |
+| BentoML, batching | 1597 samples/s | 3062 | 4086 |
+| Ray Serve, no batching | 482 samples/s | 571 | 577 |
+| Ray Serve, batching | 862 samples/s | 809 | 769 |
 
-### Przykładowe żądanie (na żywo)
+* **Batching and replicas are not alternatives, they multiply.** BentoML with batching is 4.0×, 3.7× and 2.9× faster
+  than without at 1, 2 and 4 replicas. One replica with batching still beats four without, at a quarter of the memory.
+* **BentoML scales, though not linearly** (1.9× with 2 replicas, 2.6× with 4): all replicas share one GPU and the
+  laptop's cores with the load generator. The 4-replica result is also the noisiest (3600 to 4900 samples/s over the
+  three runs). Latency improves too: p95 at 128 clients falls from 163 ms to 43 ms.
+* **Ray Serve does not scale on one machine.** It runs one HTTP proxy per node, and that proxy already uses 1.6 cores,
+  so extra replicas wait behind the same funnel. With batching, throughput even *falls* with more replicas: the same
+  trickle of requests is split between more batchers, so each forms smaller batches (mean 12.9 → 9.8 → 5.3).
+  This confirms the bottleneck found in section 5. On a real cluster Ray Serve would add proxies by adding nodes.
+
+## 9. Tuning the batching window
+
+![window](results/window.png)
+
+**Ray Serve, `batch_wait_timeout_s`:**
+
+* **0 ms is no batching at all** (mean batch 1.0): a window is needed for a batch to form.
+* **The best window depends on the load:** 2 ms at 8 clients, 5 ms at 32, 50 ms at 128. A window that is right for a
+  busy server is a disaster for a quiet one: 50 ms gives the highest throughput at 128 clients (1082 samples/s) and the
+  lowest at 8 (115 vs 650).
+* **Why long windows hurt at low load:** with fewer clients than `max_batch_size` a batch can never fill up, so every
+  batch waits the whole window (right plot: the 8-client line is flat at 8). Throughput is then about
+  clients / (window + service time).
+* **Which window for a p95 ≤ 100 ms SLA?** **2 to 5 ms.** At 32 clients 5 ms gives the best throughput (921 samples/s)
+  at p95 43 ms; 2 ms is within 8% of it and is the only setting that also helps at 8 clients. At 128 clients *no* window
+  meets the SLA (best: 140 ms), so there the fix is capacity, not the window.
+
+**BentoML, `max_latency_ms`:** this is not a window but a budget, and it changes nothing until it is too small.
+
+| `max_latency_ms` | 32 clients | 128 clients |
+|---|---|---|
+| 1000 | 1591 samples/s, p95 23 ms, 0% rejected | 1614 samples/s, p95 68 ms, 0% rejected |
+| 100 | 1592 samples/s, p95 23 ms, 0.2% rejected | 1574 samples/s, p95 66 ms, 2% rejected |
+| 50 | 1631 samples/s on a fresh server; **0** after the 128-client run | **1 sample/s**, 100% rejected |
+| 20 | 33 samples/s, 98% rejected | 7 samples/s, 100% rejected |
+
+At 100 ms the server sheds 2% of the load at 128 clients and is otherwise unchanged. At 50 ms it worked until the first
+overload, then rejected practically everything with 503 and did not recover even when the load went back to 32 clients.
+My clients resend immediately after a rejection, which keeps the server overloaded, but a real client that retries
+without backoff would do the same. So the budget must sit well above the real latency (here ≥ 100 ms, about 4× the p95
+at the knee), and it should be load-tested past the knee before it goes to production.
+
+## 10. So which is better: adaptive or dynamic batching?
+
+Neither always. **Adaptive is the better default; dynamic is the choice when predictability matters most.**
+
+| | Adaptive (BentoML) | Dynamic (Ray Serve) |
+|---|---|---|
+| Tuning | **None.** It follows the load by itself | The best window ranges from 2 ms (8 clients) to 50 ms (128); a wrong one costs over 5× in throughput (115 vs 650 samples/s) |
+| Bursts | **p95 77 ms** | p95 222 ms with a 5 ms window |
+| Low traffic, fresh server | **Free:** p95 2.6 ms, same as no batching | Pays the window on every request: p95 13 ms |
+| Low traffic after a burst | Remembers the burst: 399 → 23 samples/s, recovers slowly | **Unchanged:** 83 → 86 samples/s |
+| Failure mode | With a latency budget set too tight (50 ms) it rejected everything after one overload and did not recover | **None:** at worst it is slow |
+
+**A caveat on the headline numbers.** This benchmark compares two *frameworks*, not two batching algorithms in
+isolation. BentoML's higher throughput (1501 vs 907 samples/s on one replica) comes mostly from Ray Serve's HTTP proxy
+(section 5), which caps it whichever window is used (at most 1082 samples/s, section 9) and however many replicas are
+added (section 8). The rows above are the differences
+that do come from the batching rule itself: they concern how each server reacts to changing load, not how fast it is
+at its best. A clean comparison of the algorithms would need both of them inside the same server.
+
+## 11. What I would run in production
+
+**BentoML with adaptive batching, 2 to 4 replicas, `max_latency_ms` ≥ 100.** It has the highest throughput at every
+load above 2 clients, the lowest latency up to the knee and in bursts, it scales with replicas, and it needs no
+window tuning.
+I would keep each replica below its knee (about 32 concurrent requests) and add replicas beyond that.
+
+I would choose differently in two cases. If traffic is mostly quiet and p95 of single requests matters most, skip
+batching (the fastest option up to 2 concurrent requests) or use Ray Serve with a 2 ms window, which is slower but
+behaves the same at any time. And on a multi-node cluster Ray Serve's weakness measured here, one proxy on one machine,
+would no longer apply.
+
+## 12. Problems worth knowing about
+
+* **TorchScript on MPS:** `torch.jit.load(..., map_location="mps")` fails on a float64 constant in the graph. Load on
+  CPU, then `.to("mps")`.
+* **NNPACK on Apple Silicon:** for CPU batches ≥ 16 PyTorch picks NNPACK convolutions, about 10× slower than the
+  default. Disabled with `torch.backends.nnpack.set_flags(False)`.
+* **The load generator can be the bottleneck:** a single-process `httpx` client delivered 2.5× fewer requests/s than
+  `aiohttp` over several processes against the same server.
+* **Power and background load ruin measurements:** the first full run was thrown away because the laptop was on
+  battery and fell asleep, and the same configuration was 30% slower with 14 Docker containers idling in the background
+  than with 3. The benchmark now records the power state, waits for AC power and repeats any window during which it changed.
+* **The order of measurements matters** with adaptive batching (section 6): a 1-client run right after a 128-client run
+  is several times slower than on a fresh server.
+
+## Reproducing
 
 ```bash
-python client_example.py
+cd lab2 && uv venv --python 3.12 .venv && source .venv/bin/activate && uv pip install -r requirements.txt
+python export_model.py                 # HW1 checkpoint -> models/lab2/model.pt
+python benchmark/run_benchmark.py      # main sweep, about 2 h
+python benchmark/hysteresis.py         # section 6
+python benchmark/find_bottleneck.py    # section 5
+benchmark/run_extras.sh                # sections 7 to 9, about 2.5 h
+python benchmark/make_report.py        # results/results.md and all plots
 ```
-
-```
-ok  predicted cat        p=0.957   true: cat
-ok  predicted ship       p=0.966   true: ship
-ok  predicted ship       p=0.954   true: ship
-ok  predicted airplane   p=0.728   true: airplane
-ok  predicted frog       p=0.924   true: frog
-ok  predicted frog       p=0.843   true: frog
-ok  predicted automobile p=0.644   true: automobile
-ok  predicted frog       p=0.819   true: frog
-```
-
-### Co naprawdę zrobił batcher? (`/stats`, histogram rozmiarów paczek)
-
-| Konfiguracja | Najczęstsze rozmiary paczek (udział w paczkach) |
-|---|---|
-| BentoML, 8 klientów | 1 (39%), 7 (39%), 8 (22%) |
-| BentoML, 32 klientów | 25 (50%), 7 (50%) |
-| BentoML, 128 klientów | 64 (100%) |
-| Ray Serve, 8 klientów | 8 (100%) |
-| Ray Serve, 32 klientów | 3–7 (rozrzut, średnio 9) |
-| Ray Serve, 128 klientów | najczęściej 1–5 (średnio 13) |
-
-BentoML wysyła naraz tylko jedną paczkę, więc klienci dzielą się na dwie grupy, które się zmieniają: gdy jedna paczka jest
-w modelu, żądania drugiej grupy zbierają się w następną (25 + 7 = 32). Przy 128 klientach każda paczka jest pełna (64).
-W Ray Serve przy 8 klientach okno 5 ms zawsze zbiera wszystkie 8. Przy większej liczbie klientów paczki są małe i
-nierówne, bo żądania sączą się przez proxy (patrz sekcja o wąskim gardle).
-
-## Problemy, które warto znać
-
-* **NNPACK na Apple Silicon:** PyTorch dla paczek ≥ 16 na CPU wybiera konwolucje NNPACK, które na M3 są ok. 10× wolniejsze
-  (paczka 32: 110 ms zamiast 44 ms). Wyłączone przez `torch.backends.nnpack.set_flags(False)` w `common.py`.
-* **TorchScript na MPS:** `torch.jit.load(..., map_location="mps")` kończy się błędem (w grafie jest stała float64,
-  której MPS nie obsługuje). Trzeba wczytać na CPU i dopiero przenieść: `.to("mps")`.
-* **Klient potrafi być wąskim gardłem:** jednoprocesowy klient `httpx` dawał ok. 2,5× mniej żądań/s niż `aiohttp`
-  rozłożony na kilka procesów, na tym samym serwerze.
-* **Pierwszy pełny przebieg był bezwartościowy** ([`results/invalid_run1/`](results/invalid_run1/)): laptop był na baterii,
-  zasnął po zamknięciu klapy (`caffeinate` tego nie blokuje na baterii), a pod koniec włączył się tryb niskiego
-  poboru energii. Stąd zapis stanu zasilania przy każdym pomiarze.
-* **Drugi przebieg, częściowo powtórzony:** ładowarka kilka razy się rozłączała, a macOS sam włączał tryb niskiego
-  poboru energii. Benchmark czeka teraz na zasilacz przed każdym oknem i powtarza okno, w którym zasilanie się zmieniło
-  (odłożone w [`results/invalid_run2_power/`](results/invalid_run2_power/)).
-* **Uczciwe porównanie wymaga tego samego tła:** część BentoML szła przy 3 kontenerach Dockera w tle, pierwsza część
-  Ray Serve przy 14, a ta sama konfiguracja była wtedy ok. 30% wolniejsza. Dlatego wszystkie pomiary Ray Serve i CPU bez
-  batchowania powtórzono przy 3 kontenerach; stare są w
-  [`results/invalid_run2_conditions/`](results/invalid_run2_conditions/). Warunki końcowe: zasilacz, 3 bezczynne kontenery Dockera.
-* **Histereza adaptacyjnego batchowania** sprawia, że kolejność pomiarów ma znaczenie (patrz „Dynamiczne vs adaptacyjne").
-  Pokazujemy ją, a nie ukrywamy: w głównej tabeli widać ją jako duży rozrzut przy c=1.
-* **Procesy `spawn` czytają skrypt główny od nowa:** klienci działają w `multiprocessing` ze `spawn`, więc pliku skryptu
-  nie wolno zmieniać ani przemianowywać w trakcie benchmarku. (`benchmark/bottleneck.py` przemianowano na
-  `find_bottleneck.py`, bo przesłaniał pakiet `bottleneck`, który importuje pandas.)
-* **Logi dostępu** (jedna linia na żądanie) są wyłączone w obu serwerach, bo przy tysiącach żądań/s są częścią mierzonego narzutu.
-* Domyślne porty 3000/8000 bywają zajęte; tutaj 3111/8111.

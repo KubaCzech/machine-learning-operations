@@ -150,3 +150,86 @@ Cost of the pieces of one request, measured in-process without HTTP:
 | model, batch of 1 (incl. copy to and from the GPU) | 1.90 |
 | model, batch of 64 | 6.41 (0.100 per image) |
 | whole `predict` for 1 image | 1.69 |
+
+## Unpredictable traffic (`benchmark/bursty.py`)
+
+Open loop, Poisson arrivals: 50 requests/s with 5 bursts of 800 requests/s at random moments, 60 s per run, mean of 3 traffic patterns. Latency is counted from the scheduled arrival.
+
+| Configuration | Quiet p50 [ms] | Quiet p95 [ms] | Burst p50 [ms] | Burst p95 [ms] | 2 s after a burst p95 [ms] | Mean batch | Failed |
+|---|---|---|---|---|---|---|---|
+| BentoML, no batching | 6.4 | 14.0 | 1042 | 1692 | 1671 | 1.0 | 38 |
+| BentoML, batching | 11.3 | 17.7 | 8 | 77 | 18 | 2.7 | 0 |
+| Ray Serve, no batching | 7.5 | 12.2 | 897 | 1452 | 1406 | 1.0 | 0 |
+| Ray Serve, batching | 13.3 | 16.9 | 24 | 222 | 30 | 3.2 | 0 |
+| Ray Serve, batching, 2 ms window | 9.2 | 11.9 | 38 | 272 | 16 | 2.2 | 0 |
+
+![bursty](bursty.png)
+
+## Scaling out: replicas
+
+| Tool | Batching | Replicas | Clients | Throughput [samples/s] | p50 [ms] | p95 [ms] | p99 [ms] | Mean batch | Failed |
+|---|---|---|---|---|---|---|---|---|---|
+| BentoML | no | 1 | 32 | 410 ± 6 | 78.0 | 82.0 | 181.8 | 1.0 | 0.0% |
+| BentoML | no | 1 | 128 | 403 ± 4 | 312.2 | 436.3 | 455.9 | 1.0 | 0.0% |
+| BentoML | no | 2 | 32 | 841 ± 11 | 37.3 | 39.3 | 44.5 | 1.0 | 0.0% |
+| BentoML | no | 2 | 128 | 830 ± 14 | 147.6 | 237.5 | 298.7 | 1.0 | 0.0% |
+| BentoML | no | 4 | 32 | 1221 ± 334 | 27.9 | 35.4 | 43.6 | 1.0 | 0.0% |
+| BentoML | no | 4 | 128 | 1392 ± 21 | 95.8 | 131.4 | 250.2 | 1.0 | 0.0% |
+| BentoML | yes | 1 | 32 | 1583 ± 38 | 17.5 | 23.1 | 61.3 | 20.2 | 0.0% |
+| BentoML | yes | 1 | 128 | 1597 ± 89 | 57.5 | 163.4 | 534.6 | 64.0 | 0.0% |
+| BentoML | yes | 2 | 32 | 2430 ± 30 | 12.5 | 16.7 | 18.9 | 10.1 | 0.0% |
+| BentoML | yes | 2 | 128 | 3062 ± 84 | 32.7 | 37.3 | 461.3 | 39.0 | 0.0% |
+| BentoML | yes | 4 | 32 | 3138 ± 51 | 9.9 | 13.0 | 14.4 | 5.3 | 0.0% |
+| BentoML | yes | 4 | 128 | 4086 ± 696 | 27.0 | 43.0 | 145.1 | 18.3 | 0.0% |
+| Ray Serve | no | 1 | 32 | 486 ± 2 | 65.7 | 66.7 | 68.5 | 1.0 | 0.0% |
+| Ray Serve | no | 1 | 128 | 482 ± 1 | 265.2 | 269.5 | 274.1 | 1.0 | 0.0% |
+| Ray Serve | no | 2 | 32 | 580 ± 3 | 55.4 | 62.4 | 67.9 | 1.0 | 0.0% |
+| Ray Serve | no | 2 | 128 | 571 ± 2 | 224.6 | 235.1 | 241.7 | 1.0 | 0.0% |
+| Ray Serve | no | 4 | 32 | 581 ± 2 | 55.6 | 64.2 | 69.0 | 1.0 | 0.0% |
+| Ray Serve | no | 4 | 128 | 577 ± 0 | 222.5 | 239.0 | 263.1 | 1.0 | 0.0% |
+| Ray Serve | yes | 1 | 32 | 922 ± 11 | 34.7 | 43.5 | 48.1 | 9.1 | 0.0% |
+| Ray Serve | yes | 1 | 128 | 862 ± 4 | 151.8 | 187.7 | 201.8 | 12.9 | 0.0% |
+| Ray Serve | yes | 2 | 32 | 885 ± 6 | 35.4 | 48.9 | 55.3 | 5.7 | 0.0% |
+| Ray Serve | yes | 2 | 128 | 809 ± 2 | 161.2 | 198.0 | 224.8 | 9.8 | 0.0% |
+| Ray Serve | yes | 4 | 32 | 811 ± 7 | 38.5 | 53.9 | 59.5 | 3.2 | 0.0% |
+| Ray Serve | yes | 4 | 128 | 769 ± 1 | 168.2 | 204.9 | 230.4 | 5.3 | 0.0% |
+
+![replicas](replicas.png)
+
+## Ray Serve: batching window sweep
+
+| Tool | Batching | Window [ms] | Clients | Throughput [samples/s] | p50 [ms] | p95 [ms] | p99 [ms] | Mean batch | Failed |
+|---|---|---|---|---|---|---|---|---|---|
+| Ray Serve | yes | 0 | 8 | 446 ± 3 | 17.9 | 18.4 | 19.0 | 1.0 | 0.0% |
+| Ray Serve | yes | 0 | 32 | 438 ± 1 | 72.9 | 74.4 | 76.2 | 1.0 | 0.0% |
+| Ray Serve | yes | 0 | 128 | 436 ± 5 | 293.4 | 299.3 | 304.0 | 1.0 | 0.0% |
+| Ray Serve | yes | 2 | 8 | 650 ± 6 | 12.3 | 15.1 | 16.2 | 4.4 | 0.0% |
+| Ray Serve | yes | 2 | 32 | 848 ± 8 | 37.6 | 42.1 | 44.2 | 3.4 | 0.0% |
+| Ray Serve | yes | 2 | 128 | 833 ± 5 | 153.5 | 163.3 | 170.8 | 3.7 | 0.0% |
+| Ray Serve | yes | 5 | 8 | 455 ± 3 | 17.6 | 19.5 | 20.4 | 8.0 | 0.0% |
+| Ray Serve | yes | 5 | 32 | 921 ± 2 | 34.8 | 43.2 | 46.9 | 9.2 | 0.0% |
+| Ray Serve | yes | 5 | 128 | 857 ± 14 | 153.1 | 186.7 | 201.8 | 12.7 | 0.0% |
+| Ray Serve | yes | 10 | 8 | 328 ± 2 | 24.5 | 26.5 | 27.6 | 8.0 | 0.0% |
+| Ray Serve | yes | 10 | 32 | 868 ± 11 | 37.0 | 45.4 | 48.8 | 16.7 | 0.0% |
+| Ray Serve | yes | 10 | 128 | 968 ± 5 | 128.5 | 174.6 | 186.5 | 21.8 | 0.0% |
+| Ray Serve | yes | 20 | 8 | 223 ± 0 | 36.0 | 38.6 | 39.8 | 8.0 | 0.0% |
+| Ray Serve | yes | 20 | 32 | 668 ± 3 | 47.6 | 56.4 | 59.7 | 31.9 | 0.0% |
+| Ray Serve | yes | 20 | 128 | 1046 ± 5 | 121.0 | 154.6 | 173.0 | 34.7 | 0.0% |
+| Ray Serve | yes | 50 | 8 | 115 ± 0 | 69.9 | 73.1 | 74.8 | 8.0 | 0.0% |
+| Ray Serve | yes | 50 | 32 | 384 ± 0 | 83.3 | 90.8 | 93.5 | 32.0 | 0.0% |
+| Ray Serve | yes | 50 | 128 | 1082 ± 6 | 117.9 | 140.2 | 156.8 | 50.5 | 0.0% |
+
+![window](window.png)
+
+## BentoML: latency budget sweep
+
+| Tool | Batching | max_latency_ms | Clients | Throughput [samples/s] | p50 [ms] | p95 [ms] | p99 [ms] | Mean batch | Failed |
+|---|---|---|---|---|---|---|---|---|---|
+| BentoML | yes | 20 | 32 | 33 ± 1 | 30.8 | 31.8 | 264.9 | 1.0 | 98.4% |
+| BentoML | yes | 20 | 128 | 7 ± 0 | 123.9 | 656.5 | 668.3 | 1.0 | 99.6% |
+| BentoML | yes | 50 | 32 | 544 ± 942 | 380.6 | 385.6 | 386.5 | 6.9 | 71.7% |
+| BentoML | yes | 50 | 128 | 1 ± 1 | 532.1 | 678.2 | 708.1 | 1.3 | 100.0% |
+| BentoML | yes | 100 | 32 | 1592 ± 32 | 17.7 | 22.8 | 34.9 | 20.0 | 0.2% |
+| BentoML | yes | 100 | 128 | 1574 ± 73 | 57.7 | 65.6 | 535.3 | 63.1 | 1.9% |
+| BentoML | yes | 1000 | 32 | 1591 ± 53 | 17.7 | 22.9 | 54.7 | 20.4 | 0.0% |
+| BentoML | yes | 1000 | 128 | 1614 ± 81 | 57.4 | 68.0 | 536.1 | 64.0 | 0.0% |

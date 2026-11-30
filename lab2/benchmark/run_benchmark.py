@@ -4,6 +4,8 @@ concurrency levels, repeat every measurement, and append one JSON line per measu
     python benchmark/run_benchmark.py                                  # full sweep, both tools, MPS
     python benchmark/run_benchmark.py --tools bentoml --concurrency 1 8 32
     python benchmark/run_benchmark.py --device cpu --concurrency 1 8 32 --out results/raw_cpu.jsonl
+    python benchmark/run_benchmark.py --replicas 1 2 4 --concurrency 32 128 --out results/raw_replicas.jsonl
+    python benchmark/run_benchmark.py --tools ray --batching 1 --batch-wait-ms 0 1 2 5 10 20 50 --out results/raw_window.jsonl
 
 Besides the client-side metrics (loadtest.py) every record holds what happened on the server
 during the measurement window: the batch sizes the batcher really formed, the share of time
@@ -146,23 +148,55 @@ def server_cpu_seconds(proc: subprocess.Popen) -> dict[str, float]:
     return out
 
 
-def measure(tool: str, proc: subprocess.Popen, concurrency: int, duration: float, warmup: float) -> dict:
+def stats_by_process(url: str, replicas: int) -> dict[int, dict]:
+    """/stats of every server process we can reach. With several replicas each request lands on one of
+    them, so we ask a few times (a new connection every time) and key the answers by process id."""
+    out: dict[int, dict] = {}
+    for _ in range(1 if replicas == 1 else 6 * replicas):
+        stats = post(url + "/stats")
+        out[stats["pid"]] = stats
+    return out
+
+
+def server_window_stats(before: dict[int, dict], after: dict[int, dict]) -> dict:
+    """What the batchers did between two /stats snapshots, summed over the replicas seen in both."""
+    histogram: dict[int, int] = {}
+    model_time = wall_time = 0.0
+    seen = [pid for pid in after if pid in before]
+    for pid in seen:
+        old = before[pid]["batch_size_histogram"]
+        for size, count in after[pid]["batch_size_histogram"].items():
+            histogram[int(size)] = histogram.get(int(size), 0) + count - old.get(size, 0)
+        model_time += after[pid]["model_time_s"] - before[pid]["model_time_s"]
+        wall_time += after[pid]["wall_time_s"] - before[pid]["wall_time_s"]
+    histogram = {size: count for size, count in sorted(histogram.items()) if count > 0}
+    calls = sum(histogram.values())
+    samples = sum(size * count for size, count in histogram.items())
+    return {
+        "server_model_time_share": model_time / wall_time if wall_time else float("nan"),  # mean over replicas
+        "server_mean_batch_size": round(samples / calls, 3) if calls else 0.0,
+        "server_batch_size_histogram": {str(size): count for size, count in histogram.items()},
+        "server_model_calls": calls,
+        "server_replicas_seen": len(seen),
+    }
+
+
+def measure(tool: str, proc: subprocess.Popen, concurrency: int, duration: float, warmup: float, replicas: int = 1) -> dict:
     url = SERVERS[tool]["url"]
     window: dict = {}
 
     def on_start() -> None:
-        post(url + "/reset_stats")
+        window["stats0"] = stats_by_process(url, replicas)
         window["cpu0"] = server_cpu_seconds(proc)
         window["host_cpu0"] = psutil.cpu_times()
 
     def on_end() -> None:
-        window["stats"] = post(url + "/stats")
+        window["stats1"] = stats_by_process(url, replicas)
         window["cpu1"] = server_cpu_seconds(proc)
         window["host_cpu1"] = psutil.cpu_times()
 
     result = run_load_test(url, concurrency, duration, warmup, on_start, on_end)
 
-    stats = window["stats"]
     cpu: dict[str, float] = {}
     for key, seconds in window["cpu1"].items():
         name = key.split(":", 1)[1]
@@ -170,10 +204,7 @@ def measure(tool: str, proc: subprocess.Popen, concurrency: int, duration: float
     h0, h1 = window["host_cpu0"], window["host_cpu1"]
     busy = (h1.user - h0.user) + (h1.system - h0.system)
     result.update(
-        server_model_time_share=stats["model_time_s"] / stats["wall_time_s"],
-        server_mean_batch_size=stats["mean_batch_size"],
-        server_batch_size_histogram=stats["batch_size_histogram"],
-        server_model_calls=stats["model_calls"],
+        **server_window_stats(window["stats0"], window["stats1"]),
         server_cpu_cores={k: round(v, 3) for k, v in cpu.items() if v >= 0.005},
         server_cpu_cores_total=round(sum(cpu.values()), 3),
         host_cpu_cores_busy=round(busy / duration, 2),  # all processes on the machine, incl. the clients
@@ -192,8 +223,9 @@ def main() -> None:
     parser.add_argument("--warmup", type=float, default=15.0)
     parser.add_argument("--device", default="mps")
     parser.add_argument("--max-batch-size", type=int, default=64)
-    parser.add_argument("--max-latency-ms", type=int, default=1000, help="BentoML latency budget")
-    parser.add_argument("--batch-wait-ms", type=float, default=5, help="Ray Serve batch_wait_timeout")
+    parser.add_argument("--replicas", nargs="+", type=int, default=[1], help="server processes (each loads the model)")
+    parser.add_argument("--max-latency-ms", nargs="+", type=int, default=[1000], help="BentoML latency budget(s)")
+    parser.add_argument("--batch-wait-ms", nargs="+", type=float, default=[5], help="Ray Serve batch_wait_timeout(s)")
     parser.add_argument("--tag", default="main", help="label stored with every record")
     parser.add_argument("--out", default=str(LAB / "results" / "raw.jsonl"))
     args = parser.parse_args()
@@ -202,63 +234,75 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     (LAB / "results" / "logs").mkdir(parents=True, exist_ok=True)
     repeat_ids = args.repeat_ids or list(range(1, args.repeats + 1))
-    total = len(args.tools) * len(args.batching) * len(args.concurrency) * len(repeat_ids)
+    # one server configuration = tool x batching x replicas x batching window (the window only matters with batching)
+    configs = []
+    for tool in args.tools:
+        for batching in args.batching:
+            windows = args.max_latency_ms if tool == "bentoml" else args.batch_wait_ms
+            for replicas in args.replicas:
+                for window in windows if batching else windows[:1]:
+                    configs.append((tool, batching, replicas, window))
+    total = len(configs) * len(args.concurrency) * len(repeat_ids)
     eta_min = total * (args.duration + args.warmup + 4) / 60
     print(f"{total} measurements, about {eta_min:.0f} min", flush=True)
 
-
     done = 0
-    for tool in args.tools:
-        for batching in args.batching:
-            env = {
-                "BATCHING": str(batching),
-                "DEVICE": args.device,
-                "MAX_BATCH_SIZE": str(args.max_batch_size),
-                "MAX_LATENCY_MS": str(args.max_latency_ms),
-                "BATCH_WAIT_MS": str(args.batch_wait_ms),
-            }
-            proc = start_server(tool, env, LAB / "results" / "logs" / f"{tool}_batching{batching}_{args.tag}.log")
-            try:
-                # repeats are the outer loop, so slow drift of the machine is spread over all levels
-                for repeat in repeat_ids:
-                    for concurrency in args.concurrency:
-                        for attempt in range(1, MAX_ATTEMPTS + 1):
-                            wait_for_power()
-                            record = {
-                                "tag": args.tag,
-                                "tool": tool,
-                                "batching": bool(batching),
-                                "device": args.device,
-                                "repeat": repeat,
-                                "attempt": attempt,
-                                "max_batch_size": args.max_batch_size,
-                                "max_latency_ms": args.max_latency_ms if tool == "bentoml" else None,
-                                "batch_wait_ms": args.batch_wait_ms if tool == "ray" else None,
-                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                "host": f"{platform.machine()} {platform.system()} {platform.release()}",
-                                **power_state(),
-                                **measure(tool, proc, concurrency, args.duration, args.warmup),
-                            }
-                            record["window_end_power"] = power_state()
-                            if power_ok(record) and power_ok(record["window_end_power"]):
-                                break
-                            # power changed during the window: keep the record aside and measure again
-                            print(f"power changed during c={concurrency} rep={repeat}, measuring again", flush=True)
-                            with open(out.with_name(out.stem + "_invalid_power.jsonl"), "a") as f:
-                                f.write(json.dumps(record) + "\n")
-                        with open(out, "a") as f:
+    for tool, batching, replicas, window in configs:
+        max_latency_ms = window if tool == "bentoml" else args.max_latency_ms[0]
+        batch_wait_ms = window if tool == "ray" else args.batch_wait_ms[0]
+        env = {
+            "BATCHING": str(batching),
+            "DEVICE": args.device,
+            "REPLICAS": str(replicas),
+            "MAX_BATCH_SIZE": str(args.max_batch_size),
+            "MAX_LATENCY_MS": str(max_latency_ms),
+            "BATCH_WAIT_MS": str(batch_wait_ms),
+        }
+        log = LAB / "results" / "logs" / f"{tool}_batching{batching}_r{replicas}_w{window:g}_{args.tag}.log"
+        proc = start_server(tool, env, log)
+        try:
+            # repeats are the outer loop, so slow drift of the machine is spread over all levels
+            for repeat in repeat_ids:
+                for concurrency in args.concurrency:
+                    for attempt in range(1, MAX_ATTEMPTS + 1):
+                        wait_for_power()
+                        record = {
+                            "tag": args.tag,
+                            "tool": tool,
+                            "batching": bool(batching),
+                            "device": args.device,
+                            "repeat": repeat,
+                            "attempt": attempt,
+                            "max_batch_size": args.max_batch_size,
+                            "replicas": replicas,
+                            "max_latency_ms": max_latency_ms if tool == "bentoml" else None,
+                            "batch_wait_ms": batch_wait_ms if tool == "ray" else None,
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "host": f"{platform.machine()} {platform.system()} {platform.release()}",
+                            **power_state(),
+                            **measure(tool, proc, concurrency, args.duration, args.warmup, replicas),
+                        }
+                        record["window_end_power"] = power_state()
+                        if power_ok(record) and power_ok(record["window_end_power"]):
+                            break
+                        # power changed during the window: keep the record aside and measure again
+                        print(f"power changed during c={concurrency} rep={repeat}, measuring again", flush=True)
+                        with open(out.with_name(out.stem + "_invalid_power.jsonl"), "a") as f:
                             f.write(json.dumps(record) + "\n")
-                        done += 1
-                        print(
-                            f"[{done}/{total}] {tool} batching={batching} c={concurrency} rep={repeat}: "
-                            f"{record['throughput_sps']:.0f} samples/s, p95 {record['latency_p95_ms']:.1f} ms, "
-                            f"mean batch {record['server_mean_batch_size']}, "
-                            f"model {record['server_model_time_share']:.0%}, "
-                            f"failed {record['requests_failed']}, client cpu {record['client_max_cpu_share']:.0%}",
-                            flush=True,
-                        )
-            finally:
-                stop_server(tool, proc)
+                    with open(out, "a") as f:
+                        f.write(json.dumps(record) + "\n")
+                    done += 1
+                    print(
+                        f"[{done}/{total}] {tool} batching={batching} replicas={replicas} window={window:g} "
+                        f"c={concurrency} rep={repeat}: "
+                        f"{record['throughput_sps']:.0f} samples/s, p95 {record['latency_p95_ms']:.1f} ms, "
+                        f"mean batch {record['server_mean_batch_size']}, "
+                        f"model {record['server_model_time_share']:.0%}, "
+                        f"failed {record['requests_failed']}, client cpu {record['client_max_cpu_share']:.0%}",
+                        flush=True,
+                    )
+        finally:
+            stop_server(tool, proc)
 
 
 if __name__ == "__main__":

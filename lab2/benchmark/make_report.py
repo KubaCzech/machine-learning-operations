@@ -134,10 +134,10 @@ def detail_table(agg: pd.DataFrame) -> list[str]:
     return lines
 
 
-def series(agg: pd.DataFrame):
+def series(agg: pd.DataFrame, by: str = "concurrency"):
     for tool in TOOLS:
         for batching in (False, True):
-            part = agg[(agg.tool == tool) & (agg.batching == batching)].sort_values("concurrency")
+            part = agg[(agg.tool == tool) & (agg.batching == batching)].sort_values(by)
             if part.empty:
                 continue
             style = {
@@ -229,6 +229,180 @@ def plot_bottleneck(agg: pd.DataFrame, path: Path) -> None:
     plt.close(fig)
 
 
+def plot_concept(path: Path) -> None:
+    """Schematic of what a batcher does: the same arrivals served one by one and in batches.
+    Model cost as measured on this machine: about 1.9 ms per call + 0.1 ms per image."""
+    arrivals = [0.0, 0.4, 0.9, 1.3, 1.6, 2.2, 2.7, 3.1, 3.8, 4.4, 13.0, 19.0]
+    call_ms = lambda n: 1.9 + 0.1 * n  # noqa: E731
+    window = 5.0
+
+    one_by_one, free_at = [], 0.0  # (start, end, requests)
+    for t in arrivals:
+        start = max(t, free_at)
+        free_at = start + call_ms(1)
+        one_by_one.append((start, free_at, [t]))
+    batched, free_at, queue = [], 0.0, list(arrivals)
+    while queue:
+        start = max(queue[0] + window, free_at)  # the first waiting request opens the window
+        members = [t for t in queue if t <= start]
+        queue = queue[len(members) :]
+        free_at = start + call_ms(len(members))
+        batched.append((start, free_at, members))
+
+    fig, axes = plt.subplots(2, 1, figsize=(12, 4.2), sharex=True)
+    rows = [
+        ("No batching: one model call per request, requests queue behind each other", one_by_one, MUTED),
+        (f"Batching with a {window:g} ms window: wait for company, then one call for the whole batch", batched, COLOR["bentoml"]),
+    ]
+    for ax, (title, calls, color) in zip(axes, rows):
+        ax.scatter(arrivals, [1] * len(arrivals), marker="v", color=INK, s=45, zorder=3, label="request arrives")
+        waits = []
+        for start, end, members in calls:
+            ax.add_patch(plt.Rectangle((start, -0.35), end - start, 0.7, facecolor=color, edgecolor=SURFACE, lw=1.5))
+            ax.text((start + end) / 2, 0, str(len(members)), ha="center", va="center", color="white", fontsize=8, fontweight="bold")
+            waits += [end - t for t in members]
+        ax.set_title(f"{title}   (mean latency {sum(waits) / len(waits):.1f} ms, {len(calls)} model calls)", fontsize=10)
+        ax.set_ylim(-0.7, 1.5)
+        ax.set_yticks([0, 1], ["model", "arrivals"])
+        ax.grid(axis="y", visible=False)
+    axes[1].set_xlabel("time [ms]")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_replicas(df: pd.DataFrame, path: Path) -> None:
+    agg = (
+        df.groupby(["tool", "batching", "replicas", "concurrency"])
+        .agg(thr=("throughput_sps", "mean"), thr_std=("throughput_sps", "std"), p95=("latency_p95_ms", "mean"))
+        .reset_index()
+        .fillna(0.0)
+    )
+    levels = sorted(agg.concurrency.unique())
+    fig, axes = plt.subplots(1, len(levels), figsize=(6 * len(levels), 5.2), sharey=True, squeeze=False)
+    for ax, c in zip(axes[0], levels):
+        for part, style in series(agg[agg.concurrency == c], by="replicas"):
+            ax.errorbar(part.replicas, part.thr, yerr=part.thr_std, capsize=2, **style)
+        ax.set_title(f"{c} concurrent clients: throughput [samples/s]")
+        ax.set_xticks(sorted(agg.replicas.unique()))
+        ax.set_xlabel("server processes (replicas)")
+    axes[0][0].set_ylim(0, (agg.thr + agg.thr_std).max() * 1.08)
+    fig.suptitle("Scaling out: does batching still pay off with more replicas?", x=0.01, ha="left", fontsize=12, fontweight="bold")
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=4)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_window(df: pd.DataFrame, path: Path, sla_ms: float = 100.0) -> None:
+    ray = df[df.tool == "ray"]
+    agg = (
+        ray.groupby(["batch_wait_ms", "concurrency"])
+        .agg(thr=("throughput_sps", "mean"), thr_std=("throughput_sps", "std"), p95=("latency_p95_ms", "mean"),
+             p95_std=("latency_p95_ms", "std"), batch=("server_mean_batch_size", "mean"))
+        .reset_index()
+        .fillna(0.0)
+    )
+    windows = sorted(agg.batch_wait_ms.unique())
+    positions = {w: i for i, w in enumerate(windows)}  # evenly spaced: the sweep includes 0 ms
+    shades = {c: a for c, a in zip(sorted(agg.concurrency.unique()), (0.4, 0.7, 1.0))}
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.4))
+    for c, part in agg.groupby("concurrency"):
+        x = [positions[w] for w in part.batch_wait_ms]
+        style = {"color": COLOR["ray"], "alpha": shades[c], "marker": "o", "label": f"{c} clients"}
+        axes[0].errorbar(x, part.thr, yerr=part.thr_std, capsize=2, **style)
+        axes[1].errorbar(x, part.p95, yerr=part.p95_std, capsize=2, **style)
+        axes[2].plot(x, part.batch, **style)
+    axes[0].set_title("Throughput [samples/s]")
+    axes[0].set_ylim(bottom=0)
+    axes[1].set_title("p95 latency [ms], log scale")
+    axes[1].set_yscale("log")
+    axes[1].set_yticks([20, 50, 100, 200, 300], ["20", "50", "100", "200", "300"])
+    axes[1].minorticks_off()
+    axes[1].axhline(sla_ms, color=INK, linewidth=1, linestyle=":")
+    axes[1].annotate(f"SLA: p95 = {sla_ms:g} ms", (0, sla_ms), textcoords="offset points", xytext=(2, 4), fontsize=8)
+    axes[2].set_title("Mean batch size really formed")
+    axes[2].set_ylim(bottom=0)
+    for ax in axes:
+        ax.set_xticks(range(len(windows)), [f"{w:g}" for w in windows])
+        ax.set_xlabel("batch_wait_timeout_s [ms]")
+    axes[0].legend(loc="upper left")
+    fig.suptitle("Ray Serve: tuning the batching window", x=0.01, ha="left", fontsize=12, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def bursty_label(r) -> str:
+    if isinstance(r.get("label"), str):
+        return r["label"]
+    return f"{TOOLS[r['tool']]}, {'batching' if r['batching'] else 'no batching'}"
+
+
+def plot_bursty(df: pd.DataFrame, path: Path, seed: int = 1) -> None:
+    runs = df[(df.seed == seed) & df.label.isna()]  # the four standard configurations; extra ones are in the table
+    first = runs.iloc[0]
+    t = [i * first.series_bin_s for i in range(len(first.series_requests))]
+    fig, axes = plt.subplots(2, 1, figsize=(12, 6.2), sharex=True, height_ratios=[1, 3])
+    axes[0].fill_between(t, [n / first.series_bin_s for n in first.series_requests], step="post", color=MUTED, alpha=0.5, lw=0)
+    axes[0].set_title("Incoming traffic [requests/s]: quiet periods with bursts at random moments")
+    for r in runs.to_dict("records"):
+        axes[1].plot(
+            t,
+            [v if v is not None else float("nan") for v in r["series_p95_ms"]],
+            color=COLOR[r["tool"]],
+            linestyle="-" if r["batching"] else "--",
+            linewidth=1.8 if r["batching"] else 1.3,
+            label=bursty_label(r),
+        )
+    for ax in axes:
+        for start, end in first.burst_intervals_s:
+            ax.axvspan(start, end, color=GRID, alpha=0.7, lw=0)
+    axes[1].set_yscale("log")
+    axes[1].set_yticks([10, 100, 1000], ["10", "100", "1000"])
+    axes[1].set_title("p95 latency in every 0.5 s of the run [ms], log scale (bursts shaded)")
+    axes[1].set_xlabel("time [s]")
+    axes[1].legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=4)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def bursty_table(df: pd.DataFrame) -> list[str]:
+    df = df.assign(config=[bursty_label(r) for r in df.to_dict("records")])
+    lines = [
+        "| Configuration | Quiet p50 [ms] | Quiet p95 [ms] | Burst p50 [ms] | Burst p95 [ms] | 2 s after a burst p95 [ms] "
+        "| Mean batch | Failed |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for config, part in df.groupby("config", sort=False):
+        mean = lambda col: part[col].mean()  # noqa: E731
+        lines.append(
+            f"| {config} | {mean('quiet_p50_ms'):.1f} | {mean('quiet_p95_ms'):.1f} | {mean('burst_p50_ms'):.0f} "
+            f"| {mean('burst_p95_ms'):.0f} | {mean('after_burst_p95_ms'):.0f} | {mean('server_mean_batch_size'):.1f} "
+            f"| {int(part.requests_failed.sum())} |"
+        )
+    return lines
+
+
+def sweep_table(df: pd.DataFrame, by: str, label: str) -> list[str]:
+    """One row per (tool, batching, `by`, concurrency): used for the replica and window sweeps."""
+    lines = [
+        f"| Tool | Batching | {label} | Clients | Throughput [samples/s] | p50 [ms] | p95 [ms] | p99 [ms] | Mean batch | Failed |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for (tool, batching, value, c), part in df.groupby(["tool", "batching", by, "concurrency"]):
+        failed = part.requests_failed.sum() / max(1, (part.requests_ok + part.requests_failed).sum())
+        lines.append(
+            f"| {TOOLS[tool]} | {'yes' if batching else 'no'} | {value:g} | {c} "
+            f"| {pm(part.throughput_sps.mean(), part.throughput_sps.std())} | {part.latency_p50_ms.mean():.1f} "
+            f"| {part.latency_p95_ms.mean():.1f} | {part.latency_p99_ms.mean():.1f} "
+            f"| {part.server_mean_batch_size.mean():.1f} | {failed:.1%} |"
+        )
+    return lines
+
+
 def main() -> None:
     main_df, cpu_df = load("raw.jsonl"), load("raw_cpu.jsonl")
     out: list[str] = ["# Benchmark results", "", "Generated by `benchmark/make_report.py` from `results/raw*.jsonl`.", ""]
@@ -313,6 +487,39 @@ def main() -> None:
             f"| whole `predict` for 1 image | {c['full_predict_batch1_ms']:.2f} |",
             "",
         ]
+
+    plot_concept(RESULTS / "batching_concept.png")
+
+    bursty = load("bursty.jsonl")
+    if not bursty.empty:
+        first = bursty.iloc[0]
+        plot_bursty(bursty, RESULTS / "bursty.png")
+        out += [
+            "## Unpredictable traffic (`benchmark/bursty.py`)",
+            "",
+            f"Open loop, Poisson arrivals: {first.quiet_rps:g} requests/s with {len(first.burst_intervals_s)} bursts of "
+            f"{first.burst_rps:g} requests/s at random moments, {first.duration_s:g} s per run, mean of "
+            f"{bursty.seed.nunique()} traffic patterns. Latency is counted from the scheduled arrival.",
+            "",
+            *bursty_table(bursty),
+            "",
+            "![bursty](bursty.png)",
+            "",
+        ]
+
+    replicas = load("raw_replicas.jsonl")
+    if not replicas.empty:
+        plot_replicas(replicas, RESULTS / "replicas.png")
+        out += ["## Scaling out: replicas", "", *sweep_table(replicas, "replicas", "Replicas"), "", "![replicas](replicas.png)", ""]
+
+    window = load("raw_window.jsonl")
+    if not window.empty:
+        ray, bento = window[window.tool == "ray"], window[window.tool == "bentoml"]
+        if not ray.empty:
+            plot_window(window, RESULTS / "window.png")
+            out += ["## Ray Serve: batching window sweep", "", *sweep_table(ray, "batch_wait_ms", "Window [ms]"), "", "![window](window.png)", ""]
+        if not bento.empty:
+            out += ["## BentoML: latency budget sweep", "", *sweep_table(bento, "max_latency_ms", "max_latency_ms"), ""]
 
     (RESULTS / "results.md").write_text("\n".join(out))
     print(f"wrote {RESULTS / 'results.md'}")

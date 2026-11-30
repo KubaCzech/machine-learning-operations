@@ -15,7 +15,7 @@ import os
 
 import bentoml
 
-from common import BATCHING, MAX_BATCH_SIZE, ModelRunner
+from common import BATCHING, MAX_BATCH_SIZE, REPLICAS, ModelRunner
 
 # BentoML adaptive batching: `max_latency_ms` is NOT a fixed wait window. It is the latency
 # budget of a request; the dispatcher learns how long a batch of a given size takes and decides
@@ -31,7 +31,7 @@ batching_options = (
 
 
 # access logging is off: per-request logging would be part of the measured overhead
-@bentoml.service(workers=1, traffic={"timeout": 60}, logging={"access": {"enabled": False}})
+@bentoml.service(workers=REPLICAS, traffic={"timeout": 60}, logging={"access": {"enabled": False}})
 class CifarClassifier:
     def __init__(self) -> None:
         self.runner = ModelRunner()

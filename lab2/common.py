@@ -8,6 +8,7 @@ Configuration (environment variables, read by both servers):
     TORCH_THREADS   intra-op threads on CPU   (default: 4)
     BATCHING        1 = dynamic batching on, 0 = off   (default: 1)
     MAX_BATCH_SIZE  upper bound of a batch    (default: 64)
+    REPLICAS        number of server processes, each with its own copy of the model   (default: 1)
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ MODEL_DIR = Path(os.environ.get("MODEL_DIR", ROOT / "models" / "lab2"))
 
 BATCHING = os.environ.get("BATCHING", "1") == "1"
 MAX_BATCH_SIZE = int(os.environ.get("MAX_BATCH_SIZE", "64"))
+REPLICAS = int(os.environ.get("REPLICAS", "1"))
 IMAGE_SHAPE = (32, 32, 3)
 IMAGE_BYTES = 32 * 32 * 3
 
@@ -103,6 +105,7 @@ class ModelRunner:
             calls = sum(self._batch_sizes.values())
             samples = sum(size * n for size, n in self._batch_sizes.items())
             return {
+                "pid": os.getpid(),  # with several replicas every process keeps its own statistics
                 "device": self.device,
                 "batching": BATCHING,
                 "max_batch_size": MAX_BATCH_SIZE,
