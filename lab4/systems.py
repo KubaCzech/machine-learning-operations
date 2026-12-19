@@ -1,23 +1,27 @@
-"""Bare LLM, System A (RAG) and System B (agent). Same model, same knowledge base."""
-import json
-import os
-import re
-import time
+"""Bare LLM, System A (RAG) and System B (agent). Same model, same knowledge base.
 
-from dotenv import load_dotenv
-from openai import APIConnectionError, APIStatusError, OpenAI
+The model runs through the Claude Code CLI (`claude -p`) with every built-in tool switched off, so it has no web,
+no files and no shell. The agent's only tools are the four search tools below, served from this process over MCP.
+"""
+import json
+import logging
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from functools import lru_cache
+
+import uvicorn
+from mcp.server.fastmcp import FastMCP
 
 from kb import KnowledgeBase
 
-load_dotenv()
-# Kilo Code's gateway answers its free models without any key or account.
-BASE_URL = os.getenv("LLM_BASE_URL") or "https://api.kilo.ai/api/gateway"
-MODEL = os.getenv("LLM_MODEL") or "nvidia/nemotron-3.5-lightning:free"
-API_KEY = os.getenv("LLM_API_KEY") or "anonymous"
+MODEL = os.getenv("LLM_MODEL") or "claude-haiku-5-5"
 TOP_K = 5
-MAX_STEPS = 10
-
-client = OpenAI(base_url=BASE_URL, api_key=API_KEY, timeout=120, max_retries=0)
+MAX_STEPS = 10  # model calls per question
+TIMEOUT = 300
 
 STYLE = ("Answer in at most a few sentences, or a list if the question asks for one. "
          "Give concrete names, dates and moves.")
@@ -33,121 +37,146 @@ How to work:
 - Questions often need facts from several documents: find the first fact, then search for the next one.
 - For "how many" or "list all" questions use list_documents, and several searches with different wording.
 - If one search fails, rephrase or switch tool. Open a document with read_document if a chunk looks cut off.
-- You have at most {MAX_STEPS} steps. Stop as soon as you have enough evidence.
+- You have at most {MAX_STEPS} steps, the last one being your answer. Stop as soon as you have enough evidence.
 
 {STYLE} If the data does not contain the answer after a real search, say that it is not in the data. \
 Never fill gaps from memory."""
-
-
-def _tool(name, description, required=(), **props):
-    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
-        "type": "object", "properties": props, "required": list(required)}}}
-
-
-TOOLS = [
-    _tool("semantic_search", "Vector search over text chunks. Good for ideas and paraphrases, weak for exact names.",
-          ["query"], query={"type": "string"}, k={"type": "integer", "description": "chunks to return, 1-10, default 5"}),
-    _tool("keyword_search", "BM25 search over the same chunks. Good for exact names, players, years, ECO codes, moves.",
-          ["query"], query={"type": "string", "description": "a few distinctive words"},
-          k={"type": "integer", "description": "chunks to return, 1-10, default 5"}),
-    _tool("read_document", "Read a whole document (long ones come in pages).", ["doc_id"],
-          doc_id={"type": "string", "description": "e.g. 'd0123'"}, page={"type": "integer", "description": "default 1"}),
-    _tool("list_documents", "Count and list documents by their header (moves, opening name, aliases, ECO, parent "
-          "opening). Filters are combined with AND; give at least one.",
-          text={"type": "string", "description": "substring of the header, e.g. 'gambit'"},
-          moves_prefix={"type": "string", "description": "only positions starting with these moves, e.g. '1. e4 c6'"},
-          eco={"type": "string", "description": "e.g. 'B01'"}),
-]
 
 
 def format_chunks(chunks):
     return "\n\n---\n\n".join(f"[{c['chunk_id']}] {c['text']}" for c in chunks) or "No results."
 
 
-def chat(messages, **kw):
-    """One model call. Waits out rate limits; latency counts only the call that succeeded."""
-    for attempt in range(7):
-        start = time.perf_counter()
+def build_tools(kb: KnowledgeBase, **settings) -> FastMCP:
+    server = FastMCP("kb", stateless_http=True, log_level="ERROR", **settings)
+
+    @server.tool(structured_output=False)
+    def semantic_search(query: str, k: int = 5) -> str:
+        """Vector search over text chunks. Good for ideas and paraphrases, weak for exact names. k: 1-10 chunks."""
+        return format_chunks(kb.semantic_search(query, k))
+
+    @server.tool(structured_output=False)
+    def keyword_search(query: str, k: int = 5) -> str:
+        """BM25 search over the same chunks. Good for exact names, players, years, ECO codes and moves.
+        query: a few distinctive words. k: 1-10 chunks."""
+        return format_chunks(kb.keyword_search(query, k))
+
+    @server.tool(structured_output=False)
+    def read_document(doc_id: str, page: int = 1) -> str:
+        """Read a whole document, e.g. doc_id 'd0123'. Long ones come in pages."""
+        return kb.read_document(doc_id, page)
+
+    @server.tool(structured_output=False)
+    def list_documents(text: str = "", moves_prefix: str = "", eco: str = "") -> str:
+        """Count and list documents by their header (moves, opening name, aliases, ECO, parent opening).
+        Filters are combined with AND, give at least one. text: substring of the header, e.g. 'gambit'.
+        moves_prefix: only positions starting with these moves, e.g. '1. e4 c6'. eco: e.g. 'B01'."""
+        return kb.list_documents(text, moves_prefix, eco)
+
+    return server
+
+
+@lru_cache
+def tool_server(kb: KnowledgeBase) -> str:
+    """Start the tool server once, on a free local port. Returns the CLI's --mcp-config value."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    logging.getLogger("mcp").setLevel(logging.ERROR)
+    app = build_tools(kb, host="127.0.0.1", port=port).streamable_http_app()
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True).start()
+    while not server.started:
+        time.sleep(0.05)
+    return json.dumps({"mcpServers": {"kb": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp"}}})
+
+
+def claude(system_prompt, prompt, mcp_config=None):
+    """Run the CLI in an empty directory and yield its JSON events."""
+    cmd = ["claude", "-p", "--model", MODEL, "--system-prompt", system_prompt,
+           "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
+           "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
+    if mcp_config:
+        cmd += ["--mcp-config", mcp_config, "--allowedTools", "mcp__kb", "--max-turns", str(MAX_STEPS)]
+    with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryFile("w+") as err:
+        p = subprocess.Popen(cmd, cwd=empty, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+        timer = threading.Timer(TIMEOUT, p.kill)
+        timer.start()
         try:
-            r = client.chat.completions.create(model=MODEL, messages=messages, temperature=0, max_tokens=4000, **kw)
-            if r.choices and (r.choices[0].message.content or r.choices[0].message.tool_calls):
-                u = r.usage
-                cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
-                return r.choices[0].message, {"input": u.prompt_tokens, "output": u.completion_tokens,
-                                              "cached": cached, "latency": time.perf_counter() - start}
-            error = "empty reply"
-        except (APIConnectionError, APIStatusError) as e:
-            status = getattr(e, "status_code", None)
-            headers = e.response.headers if status else {}
-            quota_gone = headers.get("x-should-retry") == "false" or float(headers.get("retry-after") or 0) > 120
-            if quota_gone or (status and status not in (408, 429) and status < 500):
-                raise
-            error = e
-        time.sleep(min(60, 3 * 2 ** attempt))
-    raise RuntimeError(f"LLM call kept failing: {error}")
+            p.stdin.write(prompt)
+            p.stdin.close()
+            finished = False
+            for line in p.stdout:
+                event = json.loads(line)
+                if event["type"] == "system" and event.get("subtype") == "init":
+                    foreign = [t for t in event["tools"] if not t.startswith("mcp__kb__")]
+                    if foreign or len(event["tools"]) != (4 if mcp_config else 0):
+                        raise RuntimeError(f"Model is not isolated, it was given: {event['tools']}")
+                finished |= event["type"] == "result"
+                yield event
+            if not finished:
+                err.seek(0)
+                raise RuntimeError(f"claude stopped without a result: {err.read()[-500:]}")
+        finally:
+            timer.cancel()
+            p.kill()
+            p.wait()
 
 
-def _result(answer, calls, **extra):
-    return {"answer": re.sub(r"(?s)<think>.*?</think>", "", answer or "").strip(), "calls": len(calls),
-            "tokens": sum(c["input"] + c["output"] for c in calls),
-            "latency": sum(c["latency"] for c in calls), "per_call": calls, **extra}
+def run_model(system_prompt, prompt, mcp_config=None):
+    """Yield ("step", ...) for every tool call, then ("final", ...) with the answer and the usage."""
+    inputs, steps, pending = {}, [], {}  # inputs: one entry per model call
+    for e in claude(system_prompt, prompt, mcp_config):
+        if e["type"] == "assistant":
+            m = e["message"]
+            u = m["usage"]
+            cached = u.get("cache_read_input_tokens", 0)
+            inputs[m["id"]] = {"input": u["input_tokens"] + u.get("cache_creation_input_tokens", 0) + cached,
+                               "cached": cached}
+            for block in m["content"]:
+                if block["type"] == "tool_use":
+                    pending[block["id"]] = {"step": len(inputs), "tool": block["name"].removeprefix("mcp__kb__"),
+                                            "args": json.dumps(block["input"], ensure_ascii=False)}
+        elif e["type"] == "user" and isinstance(e["message"]["content"], list):
+            for block in e["message"]["content"]:
+                if block["type"] == "tool_result" and block["tool_use_id"] in pending:
+                    c = block["content"]
+                    text = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c)
+                    steps.append({**pending.pop(block["tool_use_id"]), "output": text})
+                    yield "step", steps[-1]
+        elif e["type"] == "result":
+            hit_limit = e["subtype"] == "error_max_turns"
+            if e.get("is_error") and not hit_limit:
+                raise RuntimeError(e.get("result") or e["subtype"])
+            u = e["usage"]
+            yield "final", {
+                "answer": "No answer: step limit reached." if hit_limit else e["result"].strip(),
+                "calls": len(inputs), "hit_limit": hit_limit, "latency": e["duration_ms"] / 1000,
+                "tokens": u["input_tokens"] + u["cache_creation_input_tokens"] + u["cache_read_input_tokens"]
+                + u["output_tokens"],
+                "cached_tokens": u["cache_read_input_tokens"], "output_tokens": u["output_tokens"],
+                "cost_usd": e["total_cost_usd"], "per_call": list(inputs.values()), "steps": steps}
+
+
+def _final(events):
+    return [value for kind, value in events if kind == "final"][-1]
 
 
 def bare(question):
-    msg, use = chat([{"role": "system", "content": BARE_PROMPT}, {"role": "user", "content": question}])
-    return _result(msg.content, [use])
+    return _final(run_model(BARE_PROMPT, question))
 
 
 def rag(kb: KnowledgeBase, question):
     start = time.perf_counter()
     chunks = kb.semantic_search(question, TOP_K)
     search_time = time.perf_counter() - start
-    msg, use = chat([{"role": "system", "content": RAG_PROMPT},
-                     {"role": "user", "content": f"Excerpts:\n\n{format_chunks(chunks)}\n\nQuestion: {question}"}])
-    out = _result(msg.content, [use], chunks=chunks)
-    out["latency"] += search_time
-    return out
-
-
-def run_tool(kb: KnowledgeBase, name, raw_args):
-    try:
-        args = json.loads(raw_args or "{}")
-        if name in ("semantic_search", "keyword_search"):
-            return format_chunks(getattr(kb, name)(**args))
-        if name in ("read_document", "list_documents"):
-            return getattr(kb, name)(**args)
-        return f"Unknown tool {name!r}"
-    except (TypeError, ValueError, AttributeError) as e:
-        return f"Bad tool call: {e}"  # the model sees it and can correct itself
+    out = _final(run_model(RAG_PROMPT, f"Excerpts:\n\n{format_chunks(chunks)}\n\nQuestion: {question}"))
+    return {**out, "latency": out["latency"] + search_time, "chunks": chunks}
 
 
 def agent_steps(kb: KnowledgeBase, question):
-    """The agent loop. Yields every step as it happens, then the final result."""
-    messages = [{"role": "system", "content": AGENT_PROMPT}, {"role": "user", "content": question}]
-    calls, steps = [], []
-    for n in range(1, MAX_STEPS + 1):
-        last = n == MAX_STEPS
-        if last:
-            messages.append({"role": "user", "content": "Step limit reached. Answer now from what you have found."})
-        msg, use = chat(messages, tools=TOOLS, tool_choice="none" if last else "auto")
-        calls.append(use)
-        if last or not msg.tool_calls:
-            yield "final", _result(msg.content, calls, steps=steps, hit_limit=last)
-            return
-        messages.append({"role": "assistant", "content": msg.content or "", "tool_calls": [
-            {"id": t.id, "type": "function", "function": {"name": t.function.name, "arguments": t.function.arguments}}
-            for t in msg.tool_calls]})
-        for t in msg.tool_calls:
-            start = time.perf_counter()
-            output = run_tool(kb, t.function.name, t.function.arguments)
-            use["latency"] += time.perf_counter() - start
-            messages.append({"role": "tool", "tool_call_id": t.id, "content": output})
-            steps.append({"step": n, "tool": t.function.name, "args": t.function.arguments, "output": output,
-                          "thought": (msg.content or getattr(msg, "reasoning", None) or "").strip()})
-            yield "step", steps[-1]
+    yield from run_model(AGENT_PROMPT, question, tool_server(kb))
 
 
 def agent(kb: KnowledgeBase, question):
-    for kind, value in agent_steps(kb, question):
-        if kind == "final":
-            return value
+    return _final(agent_steps(kb, question))

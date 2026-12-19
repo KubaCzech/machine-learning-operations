@@ -1,4 +1,5 @@
 """Run from lab4/ after build_index.py:  python -m pytest -q"""
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -43,28 +44,40 @@ def test_list_documents_filters_by_moves(kb):
     assert out.startswith("4 documents match") and "Dinic" in out
 
 
-def test_bad_tool_calls_become_messages_not_crashes(kb):
-    assert "No document" in systems.run_tool(kb, "read_document", '{"doc_id": "x"}')
-    for name, args in (("read_document", "{}"), ("keyword_search", "not json"), ("keyword_search", "[1]")):
-        assert "Bad tool call" in systems.run_tool(kb, name, args)
-    assert "Unknown tool" in systems.run_tool(kb, "rm", "{}")
+def test_unknown_document_is_a_message_not_a_crash(kb):
+    assert "No document" in kb.read_document("x")
 
 
-def test_agent_stops_at_step_limit(kb, monkeypatch):
-    from types import SimpleNamespace as NS
-    seen = []
+def test_agent_gets_exactly_the_four_search_tools(kb):
+    tools = asyncio.run(systems.build_tools(kb).list_tools())
+    assert {t.name for t in tools} == {"semantic_search", "keyword_search", "read_document", "list_documents"}
 
-    def fake_chat(messages, **kw):
-        seen.append(kw["tool_choice"])
-        use = {"input": 1, "output": 1, "cached": 0, "latency": 0.0}
-        if kw["tool_choice"] == "none":
-            return NS(content="gave up", tool_calls=None), use
-        call = NS(id="1", function=NS(name="list_documents", arguments=json.dumps({"eco": "D16"})))
-        return NS(content="", tool_calls=[call]), use
 
-    monkeypatch.setattr(systems, "chat", fake_chat)
-    r = systems.agent(kb, "loop forever")
-    assert r["hit_limit"] and r["calls"] == systems.MAX_STEPS and r["answer"] == "gave up"
+def _fake_claude(*events):
+    return lambda *a, **kw: iter(events)
+
+
+USAGE = {"input_tokens": 1, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 5}
+
+
+def test_step_limit_is_reported_as_no_answer(monkeypatch):
+    monkeypatch.setattr(systems, "claude", _fake_claude(
+        {"type": "assistant", "message": {"id": "m1", "usage": USAGE, "content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp__kb__list_documents", "input": {"eco": "D16"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "hits"}]}},
+        {"type": "result", "subtype": "error_max_turns", "is_error": True, "usage": USAGE, "duration_ms": 1500,
+         "total_cost_usd": 0.1}))
+    r = systems._final(systems.run_model("s", "q"))
+    assert r["hit_limit"] and r["answer"].startswith("No answer")
+    assert (r["calls"], r["tokens"], r["latency"]) == (1, 116, 1.5)
+    assert r["steps"] == [{"step": 1, "tool": "list_documents", "args": '{"eco": "D16"}', "output": "hits"}]
+
+
+def test_api_errors_are_raised(monkeypatch):
+    monkeypatch.setattr(systems, "claude", _fake_claude(
+        {"type": "result", "subtype": "success", "is_error": True, "result": "usage limit"}))
+    with pytest.raises(RuntimeError, match="usage limit"):
+        systems.bare("q")
 
 
 def test_sources_of_reference_answers_exist(kb):

@@ -30,7 +30,6 @@ def show_chunks(chunks):
 def show_steps(steps):
     return "\n\n".join(
         f"**Step {s['step']}: `{s['tool']}`** `{s['args']}`\n\n"
-        + (f"> {' '.join(s['thought'].split())[:400]}\n\n" if s["thought"] else "")
         + f"<details><summary>What came back ({len(s['output']):,} characters)</summary>\n\n{block(s['output'])}\n\n</details>"
         for s in steps)
 
