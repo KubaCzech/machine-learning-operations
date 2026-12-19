@@ -1,0 +1,14 @@
+ok  predicted cat        p=0.957   true: cat
+
+request id da1a578c (look for it in the server logs), instance cifar-classifier--0000001-6c494b7578-nx66n
+
+ms               first    median of 50
+dns               7.11          reused
+tcp              15.43          reused
+tls              32.17          reused
+network          22.89           15.68
+decode            0.05            0.05
+queue             0.00            0.00
+inference         2.07            2.26
+total            25.06           19.07
+with setup       79.78

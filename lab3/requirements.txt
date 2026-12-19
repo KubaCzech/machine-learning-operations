@@ -1,0 +1,5 @@
+# everything the container needs (no PyTorch: the model is ONNX)
+fastapi==0.168.3
+uvicorn==0.58.0
+onnxruntime==1.32.0
+numpy==2.5.5

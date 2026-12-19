@@ -1,0 +1,25 @@
+{
+  "requests": 100,
+  "failed": 0,
+  "statuses": {
+    "200": 100
+  },
+  "wall_time_s": 0.946,
+  "throughput_rps": 105.7,
+  "latency_ms": {
+    "p50": 627.8,
+    "p95": 925.3
+  },
+  "queue_ms": {
+    "p50": 394.0,
+    "p95": 663.3
+  },
+  "inference_ms": {
+    "p50": 2.7,
+    "p95": 50.1
+  },
+  "requests_per_instance": {
+    "cifar-classifier--0000001-6c494b7578-nx66n": 100
+  },
+  "new_instances": 0
+}

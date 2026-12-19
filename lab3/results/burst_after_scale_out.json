@@ -1,0 +1,29 @@
+{
+  "requests": 100,
+  "failed": 0,
+  "statuses": {
+    "200": 100
+  },
+  "wall_time_s": 0.674,
+  "throughput_rps": 148.3,
+  "latency_ms": {
+    "p50": 631.1,
+    "p95": 666.4
+  },
+  "queue_ms": {
+    "p50": 0.0,
+    "p95": 3.6
+  },
+  "inference_ms": {
+    "p50": 2.3,
+    "p95": 4.1
+  },
+  "requests_per_instance": {
+    "cifar-classifier--0000001-6c494b7578-dkwjj": 21,
+    "cifar-classifier--0000001-6c494b7578-clvmj": 20,
+    "cifar-classifier--0000001-6c494b7578-nx66n": 20,
+    "cifar-classifier--0000001-6c494b7578-dcj8r": 20,
+    "cifar-classifier--0000001-6c494b7578-t6wvl": 19
+  },
+  "new_instances": 0
+}

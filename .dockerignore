@@ -1,0 +1,5 @@
+# the only Docker build context in the repo is lab3's: send nothing but what its Dockerfile copies
+*
+!lab3/app.py
+!lab3/requirements.txt
+!models/lab3
