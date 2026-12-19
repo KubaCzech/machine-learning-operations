@@ -1,0 +1,7 @@
+.venv/
+.env
+__pycache__/
+# rebuilt by build_index.py
+data/chroma/
+data/documents.json
+data/chunks.json

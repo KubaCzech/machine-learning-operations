@@ -1,0 +1,7 @@
+chromadb
+fastembed
+rank-bm25
+openai
+gradio
+python-dotenv
+mwparserfromhell
