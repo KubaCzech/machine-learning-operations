@@ -18,4 +18,4 @@ Dane (`data/`) i modele (`models/`) leżą w katalogu głównym, żeby kolejne l
 |---|---|---|---|---|
 | [lab1](lab1/) | PyTorch Lightning, monitoring (MLflow), HPO (Optuna) | [HOMEWORK1.md](homeworks/HOMEWORK1.md) | `data/cifar-10-batches-py` | `models/lab1/` |
 | [lab2](lab2/) | Serwowanie modelu jako API (BentoML, Ray Serve), benchmark dynamicznego batchowania | [HOMEWORK2.MD](homeworks/HOMEWORK2.MD) | `data/cifar-10-batches-py` | `models/lab1/best` → `models/lab2/` |
-| [lab3](lab3/) | Wdrożenie modelu w chmurze: serverless (Azure Container Apps) | [HOMEWORK3.MD](homeworks/HOMEWORK3.MD) | – | `models/lab2/` → `models/lab3/` |
+| [lab3](lab3/report.ipynb) | Wdrożenie modelu w chmurze: serverless (Azure Container Apps) | [HOMEWORK3.MD](homeworks/HOMEWORK3.MD) | – | `models/lab2/` → `models/lab3/` |

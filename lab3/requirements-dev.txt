@@ -4,6 +4,8 @@ aiohttp==3.14.5
 # tests
 pytest==9.2.0
 httpx==0.29.0
+# report.ipynb
+ipykernel==7.4.0
 # export_onnx.py only
 torch==2.5.1
 onnx==1.24.0
