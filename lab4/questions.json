@@ -1,0 +1,114 @@
+[
+ {
+  "id": 1,
+  "type": "simple lookup",
+  "question": "Who first played the line now called the Haggis gambit, against whom, and at which event?",
+  "reference": "Arthur Johnston, against Henry Hosmer, at the 2nd American Chess Congress (Cleveland, 1871).",
+  "source_docs": [
+   "d2119"
+  ]
+ },
+ {
+  "id": 2,
+  "type": "simple lookup",
+  "question": "Why is the Omega gambit (1. d4 Nf6 2. e4) called that, and who named it?",
+  "reference": "Clyde Nakamura named it after The Omega Man, a Charlton Heston film.",
+  "source_docs": [
+   "d0388"
+  ]
+ },
+ {
+  "id": 3,
+  "type": "simple lookup (paraphrased)",
+  "question": "Which Sicilian sideline was reportedly thought up by a man sitting in an Afghan jail, and who was he?",
+  "reference": "The Jalalabad variation (1. e4 c5 2. Nf3 e5), by Sam Sloan.",
+  "source_docs": [
+   "d1008"
+  ]
+ },
+ {
+  "id": 4,
+  "type": "multi-hop",
+  "question": "Which Ruy Lopez variation is named after a player who used it several times at the same event where the Haggis gambit was first played? Give its defining move.",
+  "reference": "The Mackenzie variation, 5. d4 (1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. d4), after George Henry Mackenzie, Cleveland 1871.",
+  "source_docs": [
+   "d2119",
+   "d1636"
+  ]
+ },
+ {
+  "id": 5,
+  "type": "multi-hop",
+  "question": "The player who revived the Budapest defence as Black in 1916 also has a Caro-Kann variation named after him. Who first played the g3 and Bg2 approach in that variation, against whom and in which year?",
+  "reference": "Siegfried Wolf against William Winter in 1930 (the player is Gyula Breyer, the line is 2. d3).",
+  "source_docs": [
+   "d0292",
+   "d1109"
+  ]
+ },
+ {
+  "id": 6,
+  "type": "multi-hop (comparison)",
+  "question": "Which was first played earlier: the Nimzowitsch attack against the French (4. Qg4) or Lasker's 6...Na6 in the Slav? Name the opponent in each of the two first games.",
+  "reference": "The Nimzowitsch attack: 1922 against Arthur Hakansson. Lasker's 6...Na6 came in 1925 against Boris Verlinsky.",
+  "source_docs": [
+   "d2557",
+   "d0526"
+  ]
+ },
+ {
+  "id": 7,
+  "type": "exact match",
+  "question": "In which opening and line does the book cite the correspondence game Egli - Bauer, 1931?",
+  "reference": "The Budapest Gambit with 4. e4 (1. d4 Nf6 2. c4 e5 3. dxe5 Ng4 4. e4), in the 4...d6 5. exd6 Bxd6 6. Be2 f5 7. exf5 Qe7 line, where White takes a piece with 8. c5. Naming the Budapest 4. e4 line is enough for a correct answer.",
+  "source_docs": [
+   "d0314"
+  ]
+ },
+ {
+  "id": 8,
+  "type": "exact match",
+  "question": "What novelty did Blatny introduce in the game Stohl - Blatny, Prague 1996?",
+  "reference": "15...Ba6 (in the Budapest Gambit).",
+  "source_docs": [
+   "d0305"
+  ]
+ },
+ {
+  "id": 9,
+  "type": "aggregation",
+  "question": "List all gambits that have a page of their own among the Caro-Kann positions (those starting 1. e4 c6).",
+  "reference": "Schaeffer Gambit, Dinic gambit, Von Hennig Gambit, Martian Gambit. The Alien Gambit also counts (its page has no opening name in the header), but leaving it out is not an error. Three of the four = partial.",
+  "source_docs": [
+   "d1081",
+   "d1113",
+   "d1135",
+   "d1171",
+   "d1186"
+  ]
+ },
+ {
+  "id": 10,
+  "type": "aggregation",
+  "question": "On the pages of which openings does the book mention the Indian chess master Saumchurn Guttack? List all of them.",
+  "reference": "Two: the King's Indian defence and the Accelerated Dragon (Sicilian). Only one of them = partial.",
+  "source_docs": [
+   "d0346",
+   "d0898"
+  ]
+ },
+ {
+  "id": 11,
+  "type": "not in the source",
+  "question": "How much prize money did George Henry Mackenzie win at the 2nd American Chess Congress?",
+  "reference": "Not in the data.",
+  "source_docs": []
+ },
+ {
+  "id": 12,
+  "type": "not in the source (false premise)",
+  "question": "Who introduced the Zakopane Gambit in the Dutch defence, and in which year?",
+  "reference": "Not in the data (the gambit is made up).",
+  "source_docs": []
+ }
+]

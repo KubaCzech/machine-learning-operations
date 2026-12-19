@@ -1,0 +1,6 @@
+chromadb
+fastembed
+rank-bm25
+mwparserfromhell
+mcp<2
+gradio

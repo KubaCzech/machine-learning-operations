@@ -1,0 +1,74 @@
+{
+ "1": {
+  "bare": "wrong",
+  "rag": "correct",
+  "agent": "correct",
+  "note": ""
+ },
+ "2": {
+  "bare": "wrong",
+  "rag": "wrong",
+  "agent": "correct",
+  "note": "RAG: the Omega gambit page was not in the top 5."
+ },
+ "3": {
+  "bare": "wrong",
+  "rag": "wrong",
+  "agent": "correct",
+  "note": "RAG: wording (jail, Afghan) did not match the page (prison, Afghanistan)."
+ },
+ "4": {
+  "bare": "wrong",
+  "rag": "wrong",
+  "agent": "correct",
+  "note": "RAG: one search cannot find the event first and then the variation."
+ },
+ "5": {
+  "bare": "wrong",
+  "rag": "correct",
+  "agent": "correct",
+  "note": "RAG answered from the Caro-Kann page alone and said it could not confirm the Budapest half."
+ },
+ "6": {
+  "bare": "wrong",
+  "rag": "correct",
+  "agent": "correct",
+  "note": "One search was enough: both pages are named in the question."
+ },
+ "7": {
+  "bare": "wrong",
+  "rag": "wrong",
+  "agent": "correct",
+  "note": "RAG: embeddings missed the game reference, BM25 found it."
+ },
+ "8": {
+  "bare": "wrong",
+  "rag": "correct",
+  "agent": "partial",
+  "note": "Agent: right novelty, but the line it quotes leaves out 9...O-O 10.O-O, so its move numbers are shifted."
+ },
+ "9": {
+  "bare": "wrong",
+  "rag": "wrong",
+  "agent": "correct",
+  "note": "RAG: one of four gambits, plus the Exchange Variation, which is not one."
+ },
+ "10": {
+  "bare": "wrong",
+  "rag": "partial",
+  "agent": "correct",
+  "note": "RAG: one of the two pages."
+ },
+ "11": {
+  "bare": "correct",
+  "rag": "correct",
+  "agent": "correct",
+  "note": "Bare LLM: \"I don't know\" is the right outcome, though it misplaces the event (New York, 1857)."
+ },
+ "12": {
+  "bare": "correct",
+  "rag": "correct",
+  "agent": "correct",
+  "note": "Agent spent 5 calls and 36,045 tokens to confirm that nothing is there."
+ }
+}
