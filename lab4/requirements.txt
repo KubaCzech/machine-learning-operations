@@ -4,3 +4,5 @@ rank-bm25
 mwparserfromhell
 mcp<2
 gradio
+chess
+markdown-it-py

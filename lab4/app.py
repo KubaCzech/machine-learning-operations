@@ -1,95 +1,80 @@
 """Side-by-side UI. Usage: python app.py  ->  http://127.0.0.1:7860"""
 import json
 from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 from pathlib import Path
 
 import gradio as gr
 
-from systems import MODEL, KnowledgeBase, agent_steps, rag
+from render import agent_panel, rag_panel
+from systems import KnowledgeBase, agent_steps, rag
 
+ROOT = Path(__file__).parent
 kb = KnowledgeBase()
 pool = ThreadPoolExecutor(8)
-CSS = "pre, pre code { white-space: pre-wrap !important; overflow-wrap: anywhere; }"
-QUESTIONS = [q["question"] for q in json.loads((Path(__file__).parent / "questions.json").read_text())]
+QUESTIONS = json.loads((ROOT / "questions.json").read_text())
+CSS = (ROOT / "style.css").read_text()
+THEME = gr.themes.Base(font=[gr.themes.GoogleFont("Figtree"), "system-ui", "sans-serif"])
+cards = {}  # button id -> question
 
 
-def stats(r):
-    return f"**{r['calls']}** model call(s) · **{r['tokens']:,}** tokens · **{r['latency']:.1f} s**"
-
-
-def block(text, limit=2500):
-    text = text if len(text) <= limit else text[:limit] + "\n[... cut in the UI only]"
-    return "~~~~text\n" + text.replace("~~~~", "") + "\n~~~~"
-
-
-def show_chunks(chunks):
-    return "\n\n".join(f"**{i}. `{c['chunk_id']}`** · similarity {c['score']}\n\n{block(c['text'])}"
-                       for i, c in enumerate(chunks, 1))
-
-
-def show_steps(steps):
-    return "\n\n".join(
-        f"**Step {s['step']}: `{s['tool']}`** `{s['args']}`\n\n"
-        + f"<details><summary>What came back ({len(s['output']):,} characters)</summary>\n\n{block(s['output'])}\n\n</details>"
-        for s in steps)
-
-
-def ask(question):
-    question = (question or "").strip()
+def ask(question, event: gr.EventData):
+    """Runs both systems; yields (question box, RAG panel, agent panel)."""
+    question = cards.get(getattr(event.target, "_id", None), question or "").strip()
     if not question:
-        raise gr.Error("Type a question first.")
-    out = ["_Searching..._", "", "", "_Thinking..._", "", ""]
-    yield out
-    rag_job = pool.submit(rag, kb, question)
-    rag_shown, steps = False, []
+        raise gr.Error("Type a question or pick one below.")
+    left, right = rag_panel(status="Searching and answering"), agent_panel(status="Deciding what to search for")
+    yield question, left, right
+    job, waiting, steps = pool.submit(rag, kb, question), True, []
 
-    def fill_rag():
+    def finish_rag():
         try:
-            r = rag_job.result()
-            out[0:3] = [r["answer"], stats(r), show_chunks(r["chunks"])]
+            return rag_panel(result=job.result())
         except Exception as e:
-            out[0] = f"RAG failed: {e}"
+            return rag_panel(error=f"RAG failed: {e}")
 
     try:
         for kind, value in agent_steps(kb, question):
             if kind == "step":
                 steps.append(value)
-                out[5] = show_steps(steps)
+                right = agent_panel(steps, status="Reading the results")
             else:
-                out[3:5] = [value["answer"], stats(value)]
-                out[5] = show_steps(steps) or "_The agent used no tools._"
-            if not rag_shown and rag_job.done():
-                fill_rag()
-                rag_shown = True
-            yield out
+                right = agent_panel(steps, result=value)
+            if waiting and job.done():
+                left, waiting = finish_rag(), False
+            yield question, left, right
     except Exception as e:
-        out[3] = f"Agent failed: {e}"
-    if not rag_shown:
-        fill_rag()
-    yield out
+        right = agent_panel(steps, error=f"Agent failed: {e}")
+    if waiting:
+        left = finish_rag()
+    yield question, left, right
 
 
 with gr.Blocks(title="RAG vs. agent: chess openings") as demo:
-    gr.Markdown(f"# RAG vs. agent: chess openings\nSame model (`{MODEL}`), same {len(kb.docs):,} wikibook pages, "
-                f"same {len(kb.chunks):,} chunks and index.")
-    with gr.Row():
-        box = gr.Textbox(label="Question", scale=5, autofocus=True)
-        button = gr.Button("Ask both", variant="primary", scale=1)
-    gr.Examples(QUESTIONS, box, label="Evaluation questions", examples_per_page=6)
-    with gr.Row():
-        with gr.Column():
-            gr.Markdown("## System A: RAG")
-            rag_answer, rag_stats = gr.Markdown(), gr.Markdown()
-            with gr.Accordion("Retrieved chunks", open=True):
-                rag_chunks = gr.Markdown()
-        with gr.Column():
-            gr.Markdown("## System B: agent")
-            agent_answer, agent_stats = gr.Markdown(), gr.Markdown()
-            with gr.Accordion("Agent steps", open=True):
-                agent_trace = gr.Markdown()
-    outputs = [rag_answer, rag_stats, rag_chunks, agent_answer, agent_stats, agent_trace]
-    button.click(ask, box, outputs)
-    box.submit(ask, box, outputs)
+    gr.HTML(f"""<div class="masthead"><h1>RAG vs. agent on chess openings</h1>
+        <p>Claude Haiku answers the same question twice from one wikibook: {len(kb.docs):,} positions,
+        {len(kb.chunks):,} passages, no internet.</p></div>""", padding=False)
+    with gr.Row(elem_classes="askbar"):
+        box = gr.Textbox(show_label=False, label="Question", placeholder="Ask about an opening, a player or a game",
+                         lines=1, max_lines=4, scale=1, container=False, autofocus=True)
+        button = gr.Button("Ask both", variant="primary", scale=0, min_width=130)
+    groups = {kind.capitalize(): list(g) for kind, g in groupby(QUESTIONS, key=lambda q: q["type"].split(" (")[0])}
+    picker = gr.Radio(list(groups), value=next(iter(groups)), show_label=False, label="Question type",
+                      container=False, elem_classes="kinds")
+    rows = []
+    for n, group in enumerate(groups.values()):
+        with gr.Row(elem_classes="cards", visible=n == 0) as row:
+            for q in group:
+                cards[gr.Button(q["question"], elem_classes="card", min_width=240)._id] = q["question"]
+        rows.append(row)
+    picker.change(lambda kind: [gr.Row(visible=k == kind) for k in groups], picker, rows,
+                  show_progress="hidden", queue=False)
+    with gr.Row(elem_classes="results"):
+        left = gr.HTML(rag_panel(), padding=False)
+        right = gr.HTML(agent_panel(), padding=False)
+    # one event for every trigger, so a second click is ignored while an answer is running
+    gr.on([button.click, box.submit, *(demo.blocks[i].click for i in cards)], ask, box, [box, left, right],
+          show_progress="hidden", trigger_mode="once")
 
 if __name__ == "__main__":
-    demo.launch(css=CSS)
+    demo.launch(css=CSS, theme=THEME)
