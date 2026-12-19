@@ -1,0 +1,14 @@
+{
+  "concurrency": 100,
+  "duration_s": 45.0,
+  "warmup_s": 15.0,
+  "client_processes": 4,
+  "requests_ok": 15564,
+  "requests_failed": 0,
+  "throughput_sps": 345.8666666666667,
+  "latency_mean_ms": 289.32471731517285,
+  "latency_p50_ms": 248.24798107147217,
+  "latency_p95_ms": 605.3787112236021,
+  "latency_p99_ms": 711.6263294219957,
+  "client_max_cpu_share": 0.08613573333333333
+}

@@ -1,0 +1,15 @@
+ok  predicted cat        p=0.957   true: cat
+
+request id b5f1cd17 (look for it in the server logs), instance cifar-classifier--0000001-6c494b7578-jgtxl
+this was the first request on its instance, so the first total may include a cold start
+
+ms               first    median of 20
+dns              17.54          reused
+tcp              12.86          reused
+tls              34.02          reused
+network       19870.88           14.79
+decode            0.06            0.05
+queue             0.00            0.00
+inference         4.21            2.17
+total         19875.20           17.02
+with setup    19939.62
