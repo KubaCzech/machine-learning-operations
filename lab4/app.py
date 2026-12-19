@@ -9,6 +9,7 @@ from systems import MODEL, KnowledgeBase, agent_steps, rag
 
 kb = KnowledgeBase()
 pool = ThreadPoolExecutor(8)
+CSS = "pre, pre code { white-space: pre-wrap !important; overflow-wrap: anywhere; }"
 QUESTIONS = [q["question"] for q in json.loads((Path(__file__).parent / "questions.json").read_text())]
 
 
@@ -92,4 +93,4 @@ with gr.Blocks(title="RAG vs. agent: chess openings") as demo:
     box.submit(ask, box, outputs)
 
 if __name__ == "__main__":
-    demo.launch()
+    demo.launch(css=CSS)

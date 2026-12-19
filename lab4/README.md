@@ -31,7 +31,7 @@ pip install pytest && python -m pytest -q
 
 * `data/raw_pages.json.gz` is the wikitext downloaded by [download.py](download.py) on 2026-12-19. Text by Wikibooks
   contributors, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
-* [corpus.py](corpus.py) turns it into 2,703 documents (2.4 million characters, too much for one prompt) and 4,293 chunks
+* [corpus.py](corpus.py) turns it into 2,703 documents (2.4 million characters, too much for one prompt) and 4,212 chunks
   of about 1,000 characters. Board diagrams are dropped. Every chunk starts with the moves, opening name, ECO code and parent.
 * Five pages about the wikibook itself (style guide, indexes) are left out.
 * Embeddings: `BAAI/bge-small-en-v1.5` with its query prefix, cosine distance, stored in Chroma.
