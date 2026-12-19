@@ -4,10 +4,12 @@ python evaluate.py          run everything  -> results/results.json
 python evaluate.py --table  results.json + grades.json -> results/table.md
 """
 import json
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 
 ROOT = Path(__file__).parent
 RESULTS = ROOT / "results"
@@ -17,22 +19,36 @@ SYSTEMS = ("bare", "rag", "agent")
 
 
 def run():
+    """Saves after every question; a rerun with the same model only does what is missing."""
     from systems import MODEL, KnowledgeBase, agent, bare, rag
+    RESULTS.mkdir(exist_ok=True)
+    path = RESULTS / "results.json"
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    rows = {r["id"]: r for r in saved["rows"]} if saved.get("model") == MODEL else {}
     kb = KnowledgeBase()
     kb.semantic_search("warm-up")  # load the embedder before anything is timed
+    lock = Lock()
 
     def one(q):
-        out = {"id": q["id"], "bare": bare(q["question"]), "rag": rag(kb, q["question"]),
-               "agent": agent(kb, q["question"])}
+        if q["id"] in rows:
+            return
+        try:
+            out = {"id": q["id"], "bare": bare(q["question"]), "rag": rag(kb, q["question"]),
+                   "agent": agent(kb, q["question"])}
+        except Exception as e:
+            print(q["id"], "FAILED:", str(e)[:300], flush=True)
+            return
+        with lock:
+            rows[q["id"]] = out
+            path.write_text(json.dumps({"model": MODEL, "date": time.strftime("%Y-%m-%d"),
+                                        "rows": [rows[i] for i in sorted(rows)]}, ensure_ascii=False, indent=1))
         print(q["id"], "done,", out["agent"]["calls"], "agent calls", flush=True)
-        return out
 
     questions = json.loads((ROOT / "questions.json").read_text())
-    with ThreadPoolExecutor(4) as pool:
-        rows = list(pool.map(one, questions))
-    RESULTS.mkdir(exist_ok=True)
-    (RESULTS / "results.json").write_text(json.dumps(
-        {"model": MODEL, "date": time.strftime("%Y-%m-%d"), "rows": rows}, ensure_ascii=False, indent=1))
+    with ThreadPoolExecutor(int(os.getenv("EVAL_WORKERS") or 4)) as pool:
+        list(pool.map(one, questions))
+    if len(rows) < len(questions):
+        sys.exit(f"{len(rows)}/{len(questions)} questions done, run again for the rest")
 
 
 def table():

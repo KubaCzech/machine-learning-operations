@@ -78,7 +78,9 @@ def chat(messages, **kw):
             error = "empty reply"
         except (APIConnectionError, APIStatusError) as e:
             status = getattr(e, "status_code", None)
-            if status and status not in (408, 429) and status < 500:
+            headers = e.response.headers if status else {}
+            quota_gone = headers.get("x-should-retry") == "false" or float(headers.get("retry-after") or 0) > 120
+            if quota_gone or (status and status not in (408, 429) and status < 500):
                 raise
             error = e
         time.sleep(min(60, 3 * 2 ** attempt))
