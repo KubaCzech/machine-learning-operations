@@ -76,6 +76,32 @@ run; answers vary a little between runs.
 
 Token counts include about 600 tokens per call that Claude Code adds itself. Latency leaves out the CLI's start-up time.
 
+### Answers and why they were right or wrong
+
+Shortened from the graded run. ✅ right, ⚠️ partly right, ❌ wrong.
+
+| # | Question (short) | RAG answer | Why | Agent answer | Why |
+|---|---|---|---|---|---|
+| 1 | Who first played the Haggis gambit, against whom, where? | ✅ Johnston v Hosmer, 2nd American Chess Congress, 1871 | The right passage was the top hit | ✅ Same | Found by name |
+| 2 | Why is it called the Omega gambit? | ❌ "Not covered" | Search returned other gambits, not the Omega page | ✅ Clyde Nakamura, after the film *The Omega Man* | Searched for the exact name |
+| 3 | Which Sicilian line came from an Afghan jail? | ❌ "Not in the excerpts" | The page was not in the top 5; it says "prison", not "jail" | ✅ Jalalabad variation, Sam Sloan | Reworded to "prison" and searched again |
+| 4 | Which Ruy Lopez line is named after a player at the Haggis gambit event? | ❌ Could not identify the event | Needs two linked searches, and RAG gets one | ✅ Mackenzie variation, 5. d4 | Found the event, then searched for it |
+| 5 | Budapest player's Caro-Kann line: who first played g3 and Bg2? | ✅ Wolf v Winter, 1930 | Found the Caro-Kann page directly, but could not confirm the Budapest link | ✅ Same, and named Breyer | Confirmed both halves |
+| 6 | Nimzowitsch attack or Lasker's 6...Na6: which came first? | ✅ Nimzowitsch, 1922 v Hakansson; Lasker, 1925 v Verlinsky | The question names both lines, so one search found both | ✅ Same | One search for each |
+| 7 | Where is Egli - Bauer, 1931 cited? | ❌ "Not mentioned" | Vector search missed the rare names | ✅ Budapest Gambit, 4. e4 | Keyword search matched the names |
+| 8 | What was Blatny's novelty in Prague 1996? | ✅ 15...Ba6 | The passage was the second hit, and RAG quoted it correctly | ⚠️ 15...Ba6, but with wrong moves before it | Left out both castling moves, so its numbering was off by one |
+| 9 | List the Caro-Kann gambits with their own page | ❌ Martian, plus the Exchange Variation | 1 of 4, plus one that is not a gambit page; 5 chunks cannot cover a full list | ✅ Schaeffer, Dinic, Von Hennig, Martian | Used `list_documents` |
+| 10 | Which pages mention Saumchurn Guttack? | ⚠️ King's Indian only | 1 of 2, and it warned there might be more | ✅ King's Indian and Accelerated Dragon | Keyword search found both |
+| 11 | How much prize money did Mackenzie win? | ✅ "Not in the data" | Did not guess | ✅ Same | Checked several searches first |
+| 12 | Who introduced the Zakopane Gambit? (made up) | ✅ "Not mentioned" | Correct in one call | ✅ Same | Correct, but took 5 calls and 36,045 tokens |
+
+RAG's five wrong answers and its partial one all came from retrieval: the passages it needed were not in the top 5. It usually
+said so; only in question 9 did it give a wrong answer. The agent's one slip was the opposite: it had the right passage but
+added extra moves and got them wrong.
+
+Two grades are debatable: RAG on 5 (right names and year, but it never confirmed the player was Breyer) and the agent on 8 (the
+novelty itself is right).
+
 ## UI
 
 **Question 4, the agent beats RAG:**
